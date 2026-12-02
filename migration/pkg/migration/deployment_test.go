@@ -1007,6 +1007,48 @@ func TestEnsureValidClusterExtensionName(t *testing.T) {
 	if err != nil || got.ClusterExtensionName != "ext-3scale-community-operator" {
 		t.Fatalf("free base with unrelated suffix = %q, err = %v", got.ClusterExtensionName, err)
 	}
+
+	// --ce-name three-scale is not one of the generated ext- candidates.
+	// A later default run must still see that annotated target.
+	customName := migrationTestClient(t, &ocv1.ClusterExtension{ObjectMeta: metav1.ObjectMeta{
+		Name:        "three-scale",
+		Annotations: map[string]string{MigratedFromSubscriptionAnnotation: subRef},
+	}})
+	if _, err := customName.ensureValidClusterExtensionName(context.Background(), ownedOpts); err == nil || !strings.Contains(err.Error(), "migration target three-scale already exists for Subscription "+subRef) {
+		t.Fatalf("custom target error = %v", err)
+	}
+	first, err := m.ensureValidClusterExtensionName(context.Background(), Options{
+		SubscriptionName: "foo.bar", SubscriptionNamespace: "ns-a",
+	})
+	if err != nil || first.ClusterExtensionName != "foobar" {
+		t.Fatalf("first normalized name = %q, err = %v", first.ClusterExtensionName, err)
+	}
+	second, err := m.ensureValidClusterExtensionName(context.Background(), Options{
+		SubscriptionName: "fo.obar", SubscriptionNamespace: "ns-b",
+		ReservedTargetNames: []string{first.ClusterExtensionName},
+	})
+	if err != nil || second.ClusterExtensionName != "foobar-2" {
+		t.Fatalf("reserved batch name = %q, err = %v", second.ClusterExtensionName, err)
+	}
+	if _, err := m.ensureValidClusterExtensionName(context.Background(), Options{
+		SubscriptionName: "foobar", SubscriptionNamespace: "ns-c",
+		ReservedTargetNames: []string{first.ClusterExtensionName},
+	}); err == nil || err.Error() != "ClusterExtension foobar already exists" {
+		t.Fatalf("reserved legal name error = %v", err)
+	}
+	kept, err := m.ensureValidClusterExtensionName(context.Background(), Options{
+		SubscriptionName: "redis-operator", SubscriptionNamespace: "ns-d",
+		ReservedTargetNames: []string{first.ClusterExtensionName},
+	})
+	if err != nil || kept.ClusterExtensionName != "redis-operator" {
+		t.Fatalf("unreserved legal name = %q, err = %v", kept.ClusterExtensionName, err)
+	}
+
+	legalRetry := ownedOpts
+	legalRetry.ClusterExtensionName = "another-operator"
+	if _, err := customName.ensureValidClusterExtensionName(context.Background(), legalRetry); err == nil || !strings.Contains(err.Error(), "migration target three-scale already exists for Subscription "+subRef) {
+		t.Fatalf("legal custom target error = %v", err)
+	}
 }
 
 func TestMigrateRejectsOwnedSanitizedTarget(t *testing.T) {

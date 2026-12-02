@@ -798,7 +798,8 @@ func (m *Migrator) Gather(ctx context.Context, opts Options) (*MigrationInfo, er
 // Equal names, and an explicit name that is not a legal ClusterObjectDeployment
 // name, are resolved through the migrated-from annotation. An invalid explicit
 // name is accepted only when the annotated object is the sanitized form of
-// that name, such as ext-3scale-operator or ext-3scale-operator-2.
+// that name, such as ext-3scale-operator or ext-3scale-operator-2. More than
+// one annotated match is an error so rollback and cleanup do not guess.
 func (m *Migrator) resolveEffectiveCEName(ctx context.Context, opts Options) (string, error) {
 	explicitTarget := opts.ClusterExtensionName != opts.SubscriptionName
 	if explicitTarget && deploymentNameValid(opts.ClusterExtensionName) {
@@ -809,6 +810,7 @@ func (m *Migrator) resolveEffectiveCEName(ctx context.Context, opts Options) (st
 	if err := m.Client.List(ctx, &ceList); err != nil {
 		return "", fmt.Errorf("list ClusterExtensions to resolve effective CE name: %w", err)
 	}
+	var matches []string
 	for _, ce := range ceList.Items {
 		if ce.Annotations[MigratedFromSubscriptionAnnotation] != subRef {
 			continue
@@ -816,9 +818,17 @@ func (m *Migrator) resolveEffectiveCEName(ctx context.Context, opts Options) (st
 		if explicitTarget && !matchesSanitizedDeploymentName(opts.ClusterExtensionName, ce.Name) {
 			continue
 		}
-		return ce.Name, nil
+		matches = append(matches, ce.Name)
 	}
-	return opts.ClusterExtensionName, nil
+	switch len(matches) {
+	case 0:
+		return opts.ClusterExtensionName, nil
+	case 1:
+		return matches[0], nil
+	default:
+		sort.Strings(matches)
+		return "", fmt.Errorf("multiple ClusterExtensions %s are annotated for Subscription %s; pass the exact ClusterExtension name", strings.Join(matches, ", "), subRef)
+	}
 }
 
 // Rollback restores an operator to OLMv0 management (R1.1).

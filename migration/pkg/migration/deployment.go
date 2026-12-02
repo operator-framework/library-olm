@@ -408,16 +408,29 @@ func buildClusterObjectDeployment(opts Options, info *MigrationInfo, phases []*o
 // deploymentNamePattern. A Classic Subscription name that does not, such as
 // 3scale-community-operator, is replaced with an ext- prefix. The Subscription
 // name itself is left unchanged so rollback can still find the source.
-// An existing target annotated for this Subscription is an error, including a
-// collision suffix. A suffix is used only when an earlier name belongs to an
-// unrelated object.
+// An existing target annotated for this Subscription is an error. That includes
+// a collision suffix and a name chosen earlier with --ce-name. A suffix is used
+// only when an earlier generated name belongs to an unrelated object. A legal
+// name already chosen by an earlier operator in this batch dry-run is the same
+// error a live batch reports: the ClusterExtension already exists.
 func (m *Migrator) ensureValidClusterExtensionName(ctx context.Context, opts Options) (Options, error) {
 	opts.ApplyDefaults()
+	subRef := fmt.Sprintf("%s/%s", opts.SubscriptionNamespace, opts.SubscriptionName)
+	occupied, err := m.deploymentNameIndex(ctx, subRef)
+	if err != nil {
+		return opts, err
+	}
+	if err := existingOwnedTargetError(occupied, subRef); err != nil {
+		return opts, err
+	}
 	current := opts.ClusterExtensionName
 	if deploymentNameValid(current) {
+		if slices.Contains(opts.ReservedTargetNames, current) {
+			return opts, fmt.Errorf("ClusterExtension %s already exists", current)
+		}
 		return opts, nil
 	}
-	unique, err := m.uniqueDeploymentName(ctx, fallbackDeploymentName(current), fmt.Sprintf("%s/%s", opts.SubscriptionNamespace, opts.SubscriptionName))
+	unique, err := m.uniqueDeploymentName(ctx, fallbackDeploymentName(current), subRef, opts.ReservedTargetNames)
 	if err != nil {
 		return opts, err
 	}
@@ -471,14 +484,26 @@ func matchesSanitizedDeploymentName(requested, actual string) bool {
 }
 
 // uniqueDeploymentName returns the first legal candidate that no other object
-// occupies. subRef is "<namespace>/<name>" of the source Subscription. Every
-// candidate is inspected before a free name is returned. A candidate already
-// annotated for that Subscription is an error, even when an earlier name is
-// now free, so a retry cannot create a second migrated target. A suffix is
-// selected only when the earlier candidates are occupied by unrelated objects.
-func (m *Migrator) uniqueDeploymentName(ctx context.Context, base, subRef string) (string, error) {
+// occupies. subRef is "<namespace>/<name>" of the source Subscription. Any
+// object already annotated for that Subscription is an error, including a
+// target whose name this sanitizer would not generate, such as --ce-name
+// three-scale. reserved lists target names already chosen by earlier operators
+// in this batch dry-run; they are treated as taken. A suffix is selected only
+// when the earlier candidates are occupied by unrelated objects.
+func (m *Migrator) uniqueDeploymentName(ctx context.Context, base, subRef string, reserved []string) (string, error) {
 	occupied, err := m.deploymentNameIndex(ctx, subRef)
 	if err != nil {
+		return "", err
+	}
+	for _, name := range reserved {
+		if name == "" {
+			continue
+		}
+		if _, ok := occupied[name]; !ok {
+			occupied[name] = deploymentOccupant{}
+		}
+	}
+	if err := existingOwnedTargetError(occupied, subRef); err != nil {
 		return "", err
 	}
 	free := ""
@@ -488,11 +513,7 @@ func (m *Migrator) uniqueDeploymentName(ctx context.Context, base, subRef string
 			suffix = fmt.Sprintf("-%d", n)
 		}
 		candidate := fitDeploymentName(base, suffix)
-		state, taken := occupied[candidate]
-		if taken && state.owned {
-			return "", fmt.Errorf("migration target %s already exists for Subscription %s", candidate, subRef)
-		}
-		if !taken && free == "" {
+		if _, taken := occupied[candidate]; !taken && free == "" {
 			free = candidate
 		}
 	}
@@ -500,6 +521,26 @@ func (m *Migrator) uniqueDeploymentName(ctx context.Context, base, subRef string
 		return "", fmt.Errorf("no available migration target name based on %q", base)
 	}
 	return free, nil
+}
+
+// existingOwnedTargetError reports every target already annotated for subRef.
+// Names are sorted so the error stays stable when several targets match.
+func existingOwnedTargetError(occupied map[string]deploymentOccupant, subRef string) error {
+	var names []string
+	for name, state := range occupied {
+		if state.owned {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	switch len(names) {
+	case 0:
+		return nil
+	case 1:
+		return fmt.Errorf("migration target %s already exists for Subscription %s", names[0], subRef)
+	default:
+		return fmt.Errorf("migration targets %s already exist for Subscription %s", strings.Join(names, ", "), subRef)
+	}
 }
 
 func fitDeploymentName(base, suffix string) string {

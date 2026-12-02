@@ -2017,6 +2017,43 @@ func TestCleanupResolvesRenamedCE(t *testing.T) {
 	}
 }
 
+func TestRollbackAndCleanupRejectAmbiguousAnnotatedTargets(t *testing.T) {
+	ctx := context.Background()
+	subRef := "openshift-operators/3scale-community-operator"
+	annotated := func(name string) *ocv1.ClusterExtension {
+		return &ocv1.ClusterExtension{ObjectMeta: metav1.ObjectMeta{
+			Name:        name,
+			Annotations: map[string]string{MigratedFromSubscriptionAnnotation: subRef},
+		}}
+	}
+	m := migrationTestClient(t, annotated("three-scale"), annotated("ext-3scale-community-operator"))
+	opts := Options{SubscriptionName: "3scale-community-operator", SubscriptionNamespace: "openshift-operators"}
+
+	err := m.Rollback(ctx, opts)
+	if err == nil || !strings.Contains(err.Error(), "multiple ClusterExtensions ext-3scale-community-operator, three-scale are annotated for Subscription "+subRef) {
+		t.Fatalf("Rollback() error = %v", err)
+	}
+	err = m.Cleanup(ctx, opts)
+	if err == nil || !strings.Contains(err.Error(), "pass the exact ClusterExtension name") {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	for _, name := range []string{"three-scale", "ext-3scale-community-operator"} {
+		if err := m.Client.Get(ctx, client.ObjectKey{Name: name}, &ocv1.ClusterExtension{}); err != nil {
+			t.Fatalf("ambiguous ClusterExtension %s changed: %v", name, err)
+		}
+	}
+
+	err = m.Rollback(ctx, Options{
+		SubscriptionName:      "3scale-community-operator",
+		SubscriptionNamespace: "openshift-operators",
+		ClusterExtensionName:  "three-scale",
+		AcknowledgeInstalled:  true,
+	})
+	if err == nil || strings.Contains(err.Error(), "multiple ClusterExtensions") || !strings.Contains(err.Error(), "ClusterExtension three-scale") {
+		t.Fatalf("explicit Rollback() error = %v, want the named target", err)
+	}
+}
+
 func TestRollbackResolvesExplicitInvalidTarget(t *testing.T) {
 	ctx := context.Background()
 	for _, ceName := range []string{"ext-3scale-operator", "ext-3scale-operator-2"} {

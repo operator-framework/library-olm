@@ -34,7 +34,11 @@ type Options struct {
 	SubscriptionName      string
 	SubscriptionNamespace string
 	ClusterExtensionName  string
-	InstallNamespace      string
+	// ReservedTargetNames are target names already chosen by earlier operators
+	// in this batch dry-run. Name selection treats them as taken. A live batch
+	// does not need them, because each created object is visible to the next operator.
+	ReservedTargetNames []string
+	InstallNamespace    string
 	// SystemManagedInstallNamespace omits ClusterExtension.spec.namespace so an
 	// operator-controller that supports the experimental API can select and
 	// create the namespace declared by the bundle metadata. It is deliberately

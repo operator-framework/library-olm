@@ -138,11 +138,20 @@ func runConvert(cmd *cobra.Command, args []string) error { //nolint:nestif
 			return err
 		}
 
+		var reserved []string
 		return convertBatch(ctx, results, batchOpts, convertDryRun, convertContinueOnErr, func(ctx context.Context, opts migration.Options) error {
 			m.Progress = progressFuncFor("convert", opts.SubscriptionNamespace+"/"+opts.SubscriptionName)
 			return m.Migrate(ctx, opts)
 		}, func(opts migration.Options) error {
-			return runConvertDryRun(cmd, m, opts)
+			opts.ReservedTargetNames = append([]string(nil), reserved...)
+			planned, err := runConvertDryRun(cmd, m, opts)
+			if err != nil {
+				return err
+			}
+			if planned != "" {
+				reserved = append(reserved, planned)
+			}
+			return nil
 		})
 	}
 
@@ -168,7 +177,7 @@ func runConvert(cmd *cobra.Command, args []string) error { //nolint:nestif
 
 	if convertDryRun {
 		startProgress()
-		err := runConvertDryRun(cmd, m, opts)
+		_, err := runConvertDryRun(cmd, m, opts)
 		clearProgress()
 		if err != nil {
 			return err
@@ -194,7 +203,7 @@ func runConvert(cmd *cobra.Command, args []string) error { //nolint:nestif
 	return output.convertDone(target, operatorName)
 }
 
-func runConvertDryRun(cmd *cobra.Command, m *migration.Migrator, opts migration.Options) error {
+func runConvertDryRun(cmd *cobra.Command, m *migration.Migrator, opts migration.Options) (string, error) {
 	ctx := cmd.Context()
 	output := selectedCommandOutput()
 	opts.ApplyDefaults()
@@ -209,40 +218,43 @@ func runConvertDryRun(cmd *cobra.Command, m *migration.Migrator, opts migration.
 		// same source-namespace refusal ordering as Migrate.
 		_, csv, ip, err := m.GetCSVAndInstallPlan(ctx, opts)
 		if err != nil {
-			return fmt.Errorf("get CSV for system-managed namespace preview: %w", err)
+			return "", fmt.Errorf("get CSV for system-managed namespace preview: %w", err)
 		}
 		bundleInfo, err := m.GetBundleInfo(ctx, opts, csv, ip)
 		if err != nil {
-			return fmt.Errorf("get bundle info for system-managed namespace preview: %w", err)
+			return "", fmt.Errorf("get bundle info for system-managed namespace preview: %w", err)
 		}
 		resourceOpts.InstallNamespace, err = opts.EffectiveInstallNamespace(bundleInfo.PackageName, csv.GetAnnotations())
 		if err != nil {
-			return err
+			return "", err
 		}
 		if resourceOpts.InstallNamespace == opts.SubscriptionNamespace {
-			return fmt.Errorf("system-managed install namespace resolves to source namespace %q; use standard migration without --system-managed-install-namespace", opts.SubscriptionNamespace)
+			return "", fmt.Errorf("system-managed install namespace resolves to source namespace %q; use standard migration without --system-managed-install-namespace", opts.SubscriptionNamespace)
 		}
 	}
 
 	result, err := m.Check(ctx, opts)
 	if err != nil {
-		return fmt.Errorf("pre-migration check failed: %w", err)
+		return "", fmt.Errorf("pre-migration check failed: %w", err)
 	}
 	if result.Status != migration.OperatorStatusEligible {
 		if err := output.dryRunChecks(target, *result); err != nil {
-			return err
+			return "", err
 		}
-		return fmt.Errorf("operator %s/%s is not eligible for migration (%s): %s", opts.SubscriptionNamespace, opts.SubscriptionName, result.Status, result.Reason)
+		return "", fmt.Errorf("operator %s/%s is not eligible for migration (%s): %s", opts.SubscriptionNamespace, opts.SubscriptionName, result.Status, result.Reason)
 	}
 
 	if err := output.dryRunChecks(target, *result); err != nil {
-		return err
+		return "", err
 	}
 	info, err := m.Gather(ctx, opts)
 	if err != nil {
-		return fmt.Errorf("failed to gather migration info: %w", err)
+		return "", fmt.Errorf("failed to gather migration info: %w", err)
 	}
-	return output.dryRunPreview(opts, resourceOpts, info)
+	if err := output.dryRunPreview(opts, resourceOpts, info); err != nil {
+		return "", err
+	}
+	return plannedClusterExtensionName(opts, info), nil
 }
 
 // plannedClusterExtensionName is the target Gather prepared. Dry-run callers
