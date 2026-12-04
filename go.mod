@@ -7,7 +7,7 @@ require (
 	github.com/google/renameio/v2 v2.0.2
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1
-	github.com/operator-framework/api v0.46.0
+	github.com/operator-framework/api v0.47.0
 	github.com/operator-framework/operator-controller v1.12.1-0.20261124145859-a2b85064875b
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.12.1
