@@ -138,11 +138,20 @@ func runConvert(cmd *cobra.Command, args []string) error { //nolint:nestif
 			return err
 		}
 
+		var reserved []string
 		return convertBatch(ctx, results, batchOpts, convertDryRun, convertContinueOnErr, func(ctx context.Context, opts migration.Options) error {
 			m.Progress = progressFuncFor("convert", opts.SubscriptionNamespace+"/"+opts.SubscriptionName)
 			return m.Migrate(ctx, opts)
 		}, func(opts migration.Options) error {
-			return runConvertDryRun(cmd, m, opts)
+			opts.ReservedTargetNames = append([]string(nil), reserved...)
+			planned, err := runConvertDryRun(cmd, m, opts)
+			if err != nil {
+				return err
+			}
+			if planned != "" {
+				reserved = append(reserved, planned)
+			}
+			return nil
 		})
 	}
 
@@ -168,7 +177,7 @@ func runConvert(cmd *cobra.Command, args []string) error { //nolint:nestif
 
 	if convertDryRun {
 		startProgress()
-		err := runConvertDryRun(cmd, m, opts)
+		_, err := runConvertDryRun(cmd, m, opts)
 		clearProgress()
 		if err != nil {
 			return err
@@ -194,7 +203,7 @@ func runConvert(cmd *cobra.Command, args []string) error { //nolint:nestif
 	return output.convertDone(target, operatorName)
 }
 
-func runConvertDryRun(cmd *cobra.Command, m *migration.Migrator, opts migration.Options) error {
+func runConvertDryRun(cmd *cobra.Command, m *migration.Migrator, opts migration.Options) (string, error) {
 	ctx := cmd.Context()
 	output := selectedCommandOutput()
 	opts.ApplyDefaults()
@@ -209,40 +218,53 @@ func runConvertDryRun(cmd *cobra.Command, m *migration.Migrator, opts migration.
 		// same source-namespace refusal ordering as Migrate.
 		_, csv, ip, err := m.GetCSVAndInstallPlan(ctx, opts)
 		if err != nil {
-			return fmt.Errorf("get CSV for system-managed namespace preview: %w", err)
+			return "", fmt.Errorf("get CSV for system-managed namespace preview: %w", err)
 		}
 		bundleInfo, err := m.GetBundleInfo(ctx, opts, csv, ip)
 		if err != nil {
-			return fmt.Errorf("get bundle info for system-managed namespace preview: %w", err)
+			return "", fmt.Errorf("get bundle info for system-managed namespace preview: %w", err)
 		}
 		resourceOpts.InstallNamespace, err = opts.EffectiveInstallNamespace(bundleInfo.PackageName, csv.GetAnnotations())
 		if err != nil {
-			return err
+			return "", err
 		}
 		if resourceOpts.InstallNamespace == opts.SubscriptionNamespace {
-			return fmt.Errorf("system-managed install namespace resolves to source namespace %q; use standard migration without --system-managed-install-namespace", opts.SubscriptionNamespace)
+			return "", fmt.Errorf("system-managed install namespace resolves to source namespace %q; use standard migration without --system-managed-install-namespace", opts.SubscriptionNamespace)
 		}
 	}
 
 	result, err := m.Check(ctx, opts)
 	if err != nil {
-		return fmt.Errorf("pre-migration check failed: %w", err)
+		return "", fmt.Errorf("pre-migration check failed: %w", err)
 	}
 	if result.Status != migration.OperatorStatusEligible {
 		if err := output.dryRunChecks(target, *result); err != nil {
-			return err
+			return "", err
 		}
-		return fmt.Errorf("operator %s/%s is not eligible for migration (%s): %s", opts.SubscriptionNamespace, opts.SubscriptionName, result.Status, result.Reason)
+		return "", fmt.Errorf("operator %s/%s is not eligible for migration (%s): %s", opts.SubscriptionNamespace, opts.SubscriptionName, result.Status, result.Reason)
 	}
 
 	if err := output.dryRunChecks(target, *result); err != nil {
-		return err
+		return "", err
 	}
 	info, err := m.Gather(ctx, opts)
 	if err != nil {
-		return fmt.Errorf("failed to gather migration info: %w", err)
+		return "", fmt.Errorf("failed to gather migration info: %w", err)
 	}
-	return output.dryRunPreview(opts, resourceOpts, info)
+	if err := output.dryRunPreview(opts, resourceOpts, info); err != nil {
+		return "", err
+	}
+	return plannedClusterExtensionName(opts, info), nil
+}
+
+// plannedClusterExtensionName is the target Gather prepared. Dry-run callers
+// still hold the original Options, whose ClusterExtensionName may be an illegal
+// Subscription name such as 3scale-community-operator.
+func plannedClusterExtensionName(opts migration.Options, info *migration.MigrationInfo) string {
+	if info != nil && info.ClusterExtensionName != "" {
+		return info.ClusterExtensionName
+	}
+	return opts.ClusterExtensionName
 }
 
 // dryRunRecord describes planned COD staging and resource changes without mutating the cluster.
@@ -251,11 +273,12 @@ func dryRunRecord(opts, resourceOpts migration.Options, info *migration.Migratio
 	for _, obj := range info.CollectedObjects {
 		kindCounts[obj.GetKind()]++
 	}
+	ceName := plannedClusterExtensionName(opts, info)
 	return outputRecord{
 		Type: "dry-run", Command: "convert", Target: opts.SubscriptionNamespace + "/" + opts.SubscriptionName,
 		Data: dryRunData{
 			Package: info.PackageName, Version: info.Version, Channel: info.Channel,
-			ClusterObjectDeployment: opts.ClusterExtensionName, ClusterExtension: opts.ClusterExtensionName,
+			ClusterObjectDeployment: ceName, ClusterExtension: ceName,
 			InstallNamespace: resourceOpts.InstallNamespace, SystemNamespace: info.SystemNamespace,
 			ManualApproval: info.ManualApproval, KindCounts: kindCounts,
 			CleanupActions: dryRunCleanupPlan(opts, resourceOpts, info), BackupDirectory: opts.BackupDirectory,
@@ -268,9 +291,10 @@ func dryRunRecord(opts, resourceOpts migration.Options, info *migration.Migratio
 func printDryRunPreview(opts, resourceOpts migration.Options, info *migration.MigrationInfo) error {
 	success(fmt.Sprintf("ClusterObjectDeployment and ClusterObjectSet APIs established; using operator-controller namespace %s", info.SystemNamespace))
 
+	ceName := plannedClusterExtensionName(opts, info)
 	success(fmt.Sprintf("Package: %s  Version: %s  Channel: %s", info.PackageName, info.Version, valueOrDefault(info.Channel, "(default)")))
 	fmt.Printf("\n  Resources that would be created:\n")
-	detail("ClusterObjectDeployment:", fmt.Sprintf("%s (wait for rollout completion and availability before creating the ClusterExtension)", opts.ClusterExtensionName))
+	detail("ClusterObjectDeployment:", fmt.Sprintf("%s (wait for rollout completion and availability before creating the ClusterExtension)", ceName))
 	detail("Template CollisionProtection:", "None initially; Prevent before enabling ClusterExtension adoption")
 	fmt.Printf("\n  Resources that would be placed into its template and controller-created COS revisions:\n")
 
@@ -283,7 +307,7 @@ func printDryRunPreview(opts, resourceOpts migration.Options, info *migration.Mi
 	}
 
 	fmt.Printf("\n  ClusterExtension that would be created:\n")
-	detail("Name:", opts.ClusterExtensionName)
+	detail("Name:", ceName)
 	if opts.SystemManagedInstallNamespace {
 		detail("Namespace:", fmt.Sprintf("(omitted; OLMv1 resolves %s from bundle metadata)", resourceOpts.InstallNamespace))
 	} else {
