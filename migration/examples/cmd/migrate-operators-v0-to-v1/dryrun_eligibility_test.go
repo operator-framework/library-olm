@@ -51,7 +51,7 @@ func TestDryRunRejectsIncompatibleInputs(t *testing.T) {
 			m := migration.NewMigrator(c, nil)
 			cmd := &cobra.Command{}
 			cmd.SetContext(t.Context())
-			err := runConvertDryRun(cmd, m, opts)
+			_, err := runConvertDryRun(cmd, m, opts)
 			if err == nil || !strings.Contains(err.Error(), "not eligible") {
 				t.Fatalf("dry-run error = %v, want eligibility refusal", err)
 			}
@@ -137,7 +137,7 @@ func TestDryRunRejectsSystemManagedSourceNamespace(t *testing.T) {
 	m := migration.NewMigrator(c, nil)
 	cmd := &cobra.Command{}
 	cmd.SetContext(t.Context())
-	err := runConvertDryRun(cmd, m, migration.Options{
+	_, err := runConvertDryRun(cmd, m, migration.Options{
 		SubscriptionName:              sub.Name,
 		SubscriptionNamespace:         sub.Namespace,
 		SystemManagedInstallNamespace: true,
