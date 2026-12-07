@@ -793,14 +793,17 @@ func (m *Migrator) Gather(ctx context.Context, opts Options) (*MigrationInfo, er
 }
 
 // resolveEffectiveCEName returns the ClusterExtension that migration actually
-// created. A valid name that differs from the Subscription name is the
-// caller's explicit target, including CLI rollback, and is returned as given.
-// Equal names, and an explicit name that is not a legal ClusterObjectDeployment
-// name, are resolved through the migrated-from annotation. An invalid explicit
-// name is accepted only when the annotated object is the sanitized form of
-// that name, such as ext-3scale-operator or ext-3scale-operator-2. More than
-// one annotated match is an error so rollback and cleanup do not guess.
+// created. A caller that supplies only a ClusterExtension name, including CLI
+// rollback, gets that name as given. A Subscription lookup uses the
+// migrated-from annotation. An invalid explicit name is accepted only when the
+// annotated object is the sanitized form of that name, such as
+// ext-3scale-operator or ext-3scale-operator-2. No annotated match is an error,
+// so rollback and cleanup do not fall back to a cluster-scoped name that may
+// belong to another namespace. More than one annotated match is an error too.
 func (m *Migrator) resolveEffectiveCEName(ctx context.Context, opts Options) (string, error) {
+	if opts.SubscriptionName == "" && opts.SubscriptionNamespace == "" && opts.ClusterExtensionName != "" {
+		return opts.ClusterExtensionName, nil
+	}
 	explicitTarget := opts.ClusterExtensionName != opts.SubscriptionName
 	if explicitTarget && deploymentNameValid(opts.ClusterExtensionName) {
 		return opts.ClusterExtensionName, nil
@@ -822,7 +825,10 @@ func (m *Migrator) resolveEffectiveCEName(ctx context.Context, opts Options) (st
 	}
 	switch len(matches) {
 	case 0:
-		return opts.ClusterExtensionName, nil
+		if explicitTarget {
+			return "", fmt.Errorf("no ClusterExtension annotated for Subscription %s matches %s", subRef, opts.ClusterExtensionName)
+		}
+		return "", fmt.Errorf("no ClusterExtension is annotated for Subscription %s", subRef)
 	case 1:
 		return matches[0], nil
 	default:

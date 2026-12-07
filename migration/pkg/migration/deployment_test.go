@@ -1051,6 +1051,51 @@ func TestEnsureValidClusterExtensionName(t *testing.T) {
 	}
 }
 
+func TestDeploymentNameInventoryIsReadOnce(t *testing.T) {
+	ctx := context.Background()
+	for _, name := range []string{"redis-operator", "3scale-community-operator"} {
+		t.Run(name, func(t *testing.T) {
+			m := migrationTestClient(t)
+			var extensions, deployments, revisions int
+			m.Client = interceptor.NewClient(m.Client.(client.WithWatch), interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					switch list.(type) {
+					case *ocv1.ClusterExtensionList:
+						extensions++
+					case *ocv1.ClusterObjectDeploymentList:
+						deployments++
+					case *ocv1.ClusterObjectSetList:
+						revisions++
+					}
+					return c.List(ctx, list, opts...)
+				},
+			})
+			if _, err := m.ensureValidClusterExtensionName(ctx, Options{
+				SubscriptionName: name, SubscriptionNamespace: "ns",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if extensions != 1 || deployments != 1 || revisions != 1 {
+				t.Fatalf("list calls for %s = extensions %d, deployments %d, revisions %d, want 1 each", name, extensions, deployments, revisions)
+			}
+		})
+	}
+
+	m := migrationTestClient(t)
+	m.Client = interceptor.NewClient(m.Client.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*ocv1.ClusterObjectDeploymentList); ok {
+				return apierrors.NewForbidden(schema.GroupResource{Group: "olm.operatorframework.io", Resource: "clusterobjectdeployments"}, "", errors.New("list denied"))
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	_, err := m.ensureValidClusterExtensionName(ctx, Options{SubscriptionName: "redis-operator", SubscriptionNamespace: "ns"})
+	if err == nil || !strings.Contains(err.Error(), "check ClusterObjectDeployment names") {
+		t.Fatalf("valid name with deployment list denied = %v", err)
+	}
+}
+
 func TestMigrateRejectsOwnedSanitizedTarget(t *testing.T) {
 	ctx := context.Background()
 	subRef := "openshift-operators/3scale-community-operator"

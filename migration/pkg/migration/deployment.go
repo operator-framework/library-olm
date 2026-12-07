@@ -430,7 +430,7 @@ func (m *Migrator) ensureValidClusterExtensionName(ctx context.Context, opts Opt
 		}
 		return opts, nil
 	}
-	unique, err := m.uniqueDeploymentName(ctx, fallbackDeploymentName(current), subRef, opts.ReservedTargetNames)
+	unique, err := uniqueDeploymentName(fallbackDeploymentName(current), subRef, occupied, opts.ReservedTargetNames)
 	if err != nil {
 		return opts, err
 	}
@@ -484,26 +484,27 @@ func matchesSanitizedDeploymentName(requested, actual string) bool {
 }
 
 // uniqueDeploymentName returns the first legal candidate that no other object
-// occupies. subRef is "<namespace>/<name>" of the source Subscription. Any
-// object already annotated for that Subscription is an error, including a
-// target whose name this sanitizer would not generate, such as --ce-name
-// three-scale. reserved lists target names already chosen by earlier operators
-// in this batch dry-run; they are treated as taken. A suffix is selected only
-// when the earlier candidates are occupied by unrelated objects.
-func (m *Migrator) uniqueDeploymentName(ctx context.Context, base, subRef string, reserved []string) (string, error) {
-	occupied, err := m.deploymentNameIndex(ctx, subRef)
-	if err != nil {
-		return "", err
+// occupies. subRef is "<namespace>/<name>" of the source Subscription. occupied
+// is the inventory ensureValidClusterExtensionName already loaded. Any object
+// already annotated for that Subscription is an error, including a target
+// whose name this sanitizer would not generate, such as --ce-name three-scale.
+// reserved lists target names already chosen by earlier operators in this
+// batch dry-run; they are treated as taken. A suffix is selected only when
+// the earlier candidates are occupied by unrelated objects.
+func uniqueDeploymentName(base, subRef string, occupied map[string]deploymentOccupant, reserved []string) (string, error) {
+	seen := make(map[string]deploymentOccupant, len(occupied)+len(reserved))
+	for k, v := range occupied {
+		seen[k] = v
 	}
 	for _, name := range reserved {
 		if name == "" {
 			continue
 		}
-		if _, ok := occupied[name]; !ok {
-			occupied[name] = deploymentOccupant{}
+		if _, ok := seen[name]; !ok {
+			seen[name] = deploymentOccupant{}
 		}
 	}
-	if err := existingOwnedTargetError(occupied, subRef); err != nil {
+	if err := existingOwnedTargetError(seen, subRef); err != nil {
 		return "", err
 	}
 	free := ""
@@ -513,7 +514,7 @@ func (m *Migrator) uniqueDeploymentName(ctx context.Context, base, subRef string
 			suffix = fmt.Sprintf("-%d", n)
 		}
 		candidate := fitDeploymentName(base, suffix)
-		if _, taken := occupied[candidate]; !taken && free == "" {
+		if _, taken := seen[candidate]; !taken && free == "" {
 			free = candidate
 		}
 	}
@@ -571,7 +572,10 @@ type deploymentOccupant struct {
 
 // deploymentNameIndex records every ClusterExtension, ClusterObjectDeployment,
 // and ClusterObjectSet group that already occupies a migration target name.
-// A missing API is ignored. Presence in the map means the name is taken.
+// Listing those cluster-scoped resources is required even for a legal requested
+// name, because a prior target may use a different name. A missing API is
+// ignored. A permission error is returned to the caller. Presence in the map
+// means the name is taken.
 func (m *Migrator) deploymentNameIndex(ctx context.Context, subRef string) (map[string]deploymentOccupant, error) {
 	index := map[string]deploymentOccupant{}
 	note := func(name string, annotations map[string]string) {
