@@ -1961,6 +1961,66 @@ func TestRollbackRejectsMissingAndMalformedBackupsWithoutMutation(t *testing.T) 
 	}
 }
 
+func TestRollbackAfterApplyDefaultsKeepsCallerNameProvenance(t *testing.T) {
+	ctx := context.Background()
+	annotated := map[string]string{
+		MigratedFromSubscriptionAnnotation:    "openshift-operators/redis-operator",
+		MigrationSubscriptionBackupAnnotation: `{"name":"redis","source":"community-operators","sourceNamespace":"openshift-marketplace"}`,
+	}
+	renamed := &ocv1.ClusterExtension{ObjectMeta: metav1.ObjectMeta{Name: "ext-3scale-operator", Annotations: annotated}}
+	m := migrationTestClient(t, renamed)
+	opts := Options{SubscriptionName: "redis-operator", SubscriptionNamespace: "openshift-operators", AcknowledgeInstalled: true}
+	opts.ApplyDefaults()
+	err := m.Rollback(ctx, opts)
+	if err == nil || strings.Contains(err.Error(), "failed to get ClusterExtension redis-operator") || !strings.Contains(err.Error(), `source namespace "openshift-operators" must exist`) {
+		t.Fatalf("defaulted rollback error = %v", err)
+	}
+
+	sameName := &ocv1.ClusterExtension{ObjectMeta: metav1.ObjectMeta{Name: "redis-operator", Annotations: annotated}}
+	other := &ocv1.ClusterExtension{ObjectMeta: metav1.ObjectMeta{
+		Name: "ext-redis-operator",
+		Annotations: map[string]string{
+			MigratedFromSubscriptionAnnotation: "openshift-operators/redis-operator",
+		},
+	}}
+	explicit := migrationTestClient(t, sameName, other)
+	chosen := Options{
+		SubscriptionName: "redis-operator", SubscriptionNamespace: "openshift-operators",
+		ClusterExtensionName: "redis-operator", AcknowledgeInstalled: true,
+	}
+	chosen.ApplyDefaults()
+	err = explicit.Rollback(ctx, chosen)
+	if err == nil || strings.Contains(err.Error(), "multiple ClusterExtensions") || !strings.Contains(err.Error(), `source namespace "openshift-operators" must exist`) {
+		t.Fatalf("explicit same-name rollback error = %v", err)
+	}
+}
+
+func TestRollbackAndCleanupRejectReplacedClusterExtension(t *testing.T) {
+	ctx := context.Background()
+	ce := &ocv1.ClusterExtension{ObjectMeta: metav1.ObjectMeta{
+		Name: "ext-sub",
+		Annotations: map[string]string{
+			MigratedFromSubscriptionAnnotation:    "ns/sub",
+			MigrationSubscriptionBackupAnnotation: `{"name":"widgets","source":"catalog","sourceNamespace":"olm"}`,
+		},
+	}}
+	sub := &operatorsv1alpha1.Subscription{ObjectMeta: metav1.ObjectMeta{Name: "sub", Namespace: "ns"}}
+	m := migrationTestClient(t, ce, sub)
+	if err := m.Client.Get(ctx, client.ObjectKeyFromObject(ce), ce); err != nil {
+		t.Fatal(err)
+	}
+	replaced := resolvedClusterExtension{name: ce.Name, uid: "replaced", subRef: "ns/sub"}
+	if err := m.rollbackClusterExtension(ctx, ce.Name, true, replaced); err == nil || !strings.Contains(err.Error(), "was replaced after resolution") {
+		t.Fatalf("Rollback() error = %v", err)
+	}
+	if err := m.cleanupConflict(ctx, ce.Name, replaced); err == nil || !strings.Contains(err.Error(), "was replaced after resolution") {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	if err := m.Client.Get(ctx, client.ObjectKeyFromObject(sub), &operatorsv1alpha1.Subscription{}); err != nil {
+		t.Fatalf("rejected cleanup deleted Subscription: %v", err)
+	}
+}
+
 func TestRollbackResolvesRenamedCE(t *testing.T) {
 	ctx := context.Background()
 	ce := &ocv1.ClusterExtension{ObjectMeta: metav1.ObjectMeta{
@@ -1973,22 +2033,22 @@ func TestRollbackResolvesRenamedCE(t *testing.T) {
 	cos := &ocv1.ClusterObjectSet{ObjectMeta: metav1.ObjectMeta{Name: "ext-3scale-community-operator-1"}}
 	m := migrationTestClient(t, ce, cos)
 
-	err := m.Rollback(ctx, Options{
+	opts := Options{
 		SubscriptionName:      "3scale-community-operator",
 		SubscriptionNamespace: "openshift-operators",
 		AcknowledgeInstalled:  true,
-	})
-	if err == nil {
-		t.Fatal("expected rollback to fail on missing source namespace, got nil")
 	}
-	if strings.Contains(err.Error(), "failed to get ClusterExtension 3scale-community-operator") {
-		t.Fatalf("Rollback used subscription name instead of annotation-resolved CE name: %v", err)
+	prepared := opts
+	prepared.clusterExtensionNameSet = prepared.ClusterExtensionName != ""
+	prepared.ApplyDefaults()
+	if got, err := m.resolveEffectiveCEName(ctx, prepared); err != nil || got.name != ce.Name {
+		t.Fatalf("resolved ClusterExtension = %q, err = %v", got.name, err)
 	}
-	if !strings.Contains(err.Error(), `source namespace "openshift-operators" must exist`) {
-		t.Fatalf("expected source namespace error (proving CE lookup succeeded), got: %v", err)
+	if err := m.Rollback(ctx, opts); err == nil {
+		t.Fatal("rollback continued without a source namespace")
 	}
 	if err := m.Client.Get(ctx, client.ObjectKeyFromObject(ce), &ocv1.ClusterExtension{}); err != nil {
-		t.Fatalf("Rollback deleted ClusterExtension before source namespace preflight: %v", err)
+		t.Fatalf("Rollback deleted ClusterExtension: %v", err)
 	}
 }
 
@@ -2002,18 +2062,21 @@ func TestCleanupResolvesRenamedCE(t *testing.T) {
 	}}
 	m := migrationTestClient(t, ce)
 
-	err := m.Cleanup(ctx, Options{
+	opts := Options{
 		SubscriptionName:      "3scale-community-operator",
 		SubscriptionNamespace: "openshift-operators",
-	})
-	if err == nil {
-		t.Fatal("expected cleanup to fail on missing catalog package, got nil")
 	}
-	if strings.Contains(err.Error(), "failed to get ClusterExtension 3scale-community-operator") {
-		t.Fatalf("Cleanup used subscription name instead of annotation-resolved CE name: %v", err)
+	prepared := opts
+	prepared.clusterExtensionNameSet = prepared.ClusterExtensionName != ""
+	prepared.ApplyDefaults()
+	if got, err := m.resolveEffectiveCEName(ctx, prepared); err != nil || got.name != ce.Name {
+		t.Fatalf("resolved ClusterExtension = %q, err = %v", got.name, err)
 	}
-	if !strings.Contains(err.Error(), "ext-3scale-community-operator") {
-		t.Fatalf("expected error referencing ext-3scale-community-operator, got: %v", err)
+	if err := m.Cleanup(ctx, opts); err == nil {
+		t.Fatal("cleanup continued without a catalog package")
+	}
+	if err := m.Client.Get(ctx, client.ObjectKeyFromObject(ce), &ocv1.ClusterExtension{}); err != nil {
+		t.Fatalf("Cleanup deleted ClusterExtension: %v", err)
 	}
 }
 
@@ -2051,6 +2114,38 @@ func TestRollbackAndCleanupRejectAmbiguousAnnotatedTargets(t *testing.T) {
 	})
 	if err == nil || strings.Contains(err.Error(), "multiple ClusterExtensions") || !strings.Contains(err.Error(), "ClusterExtension three-scale") {
 		t.Fatalf("explicit Rollback() error = %v, want the named target", err)
+	}
+}
+
+func TestRollbackAndCleanupSelectExplicitNameEqualToSubscription(t *testing.T) {
+	ctx := context.Background()
+	subRef := "ns/sub"
+	annotated := func(name string) *ocv1.ClusterExtension {
+		return &ocv1.ClusterExtension{ObjectMeta: metav1.ObjectMeta{
+			Name:        name,
+			Annotations: map[string]string{MigratedFromSubscriptionAnnotation: subRef},
+		}}
+	}
+	m := migrationTestClient(t, annotated("sub"), annotated("ext-sub-2"))
+	err := m.Rollback(ctx, Options{SubscriptionName: "sub", SubscriptionNamespace: "ns"})
+	if err == nil || !strings.Contains(err.Error(), "multiple ClusterExtensions ext-sub-2, sub are annotated for Subscription "+subRef) {
+		t.Fatalf("Rollback() error = %v, want an ambiguous Subscription lookup", err)
+	}
+
+	err = m.Rollback(ctx, Options{
+		SubscriptionName: "sub", SubscriptionNamespace: "ns", ClusterExtensionName: "sub", AcknowledgeInstalled: true,
+	})
+	if err == nil || strings.Contains(err.Error(), "multiple ClusterExtensions") || !strings.Contains(err.Error(), "ClusterExtension sub") {
+		t.Fatalf("Rollback() error = %v, want the ClusterExtension named sub", err)
+	}
+	err = m.Cleanup(ctx, Options{
+		SubscriptionName: "sub", SubscriptionNamespace: "ns", ClusterExtensionName: "sub",
+	})
+	if err == nil || strings.Contains(err.Error(), "multiple ClusterExtensions") || !strings.Contains(err.Error(), "ClusterExtension sub") {
+		t.Fatalf("Cleanup() error = %v, want the ClusterExtension named sub", err)
+	}
+	if err := m.Client.Get(ctx, client.ObjectKey{Name: "ext-sub-2"}, &ocv1.ClusterExtension{}); err != nil {
+		t.Fatalf("selecting sub changed ext-sub-2: %v", err)
 	}
 }
 
@@ -2106,6 +2201,54 @@ func TestRollbackKeepsRequestedClusterExtensionName(t *testing.T) {
 	}
 	if err := m.Client.Get(ctx, client.ObjectKeyFromObject(foreign), &ocv1.ClusterExtension{}); err != nil {
 		t.Fatalf("exact ClusterExtension name changed my-operator: %v", err)
+	}
+}
+
+func TestRollbackAndCleanupRejectExplicitNameFromAnotherNamespace(t *testing.T) {
+	ctx := context.Background()
+	foreign := &ocv1.ClusterExtension{ObjectMeta: metav1.ObjectMeta{
+		Name: "unrelated-ce",
+		Annotations: map[string]string{
+			MigratedFromSubscriptionAnnotation:    "ns-b/other",
+			MigrationSubscriptionBackupAnnotation: `{"name":"widgets","source":"catalog","sourceNamespace":"olm"}`,
+		},
+	}}
+	foreignSub := &operatorsv1alpha1.Subscription{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "ns-b"}}
+	m := migrationTestClient(t, foreign, foreignSub)
+	opts := Options{
+		SubscriptionName: "my-operator", SubscriptionNamespace: "ns-a", ClusterExtensionName: "unrelated-ce",
+	}
+	want := "ClusterExtension unrelated-ce is not annotated for Subscription ns-a/my-operator"
+
+	err := m.Rollback(ctx, opts)
+	if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "ns-b") {
+		t.Fatalf("Rollback() error = %v, want annotation mismatch", err)
+	}
+	err = m.Cleanup(ctx, opts)
+	if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "ns-b") {
+		t.Fatalf("Cleanup() error = %v, want annotation mismatch", err)
+	}
+	if err := m.Client.Get(ctx, client.ObjectKeyFromObject(foreign), &ocv1.ClusterExtension{}); err != nil {
+		t.Fatalf("foreign ClusterExtension changed: %v", err)
+	}
+	if err := m.Client.Get(ctx, client.ObjectKeyFromObject(foreignSub), &operatorsv1alpha1.Subscription{}); err != nil {
+		t.Fatalf("foreign Subscription changed: %v", err)
+	}
+
+	owned := &ocv1.ClusterExtension{ObjectMeta: metav1.ObjectMeta{
+		Name: "unrelated-ce",
+		Annotations: map[string]string{
+			MigratedFromSubscriptionAnnotation:    "ns-a/my-operator",
+			MigrationSubscriptionBackupAnnotation: `{"name":"widgets","source":"catalog","sourceNamespace":"olm"}`,
+		},
+	}}
+	ownedClient := migrationTestClient(t, owned)
+	err = ownedClient.Rollback(ctx, Options{
+		SubscriptionName: "my-operator", SubscriptionNamespace: "ns-a",
+		ClusterExtensionName: "unrelated-ce", AcknowledgeInstalled: true,
+	})
+	if err == nil || strings.Contains(err.Error(), "not annotated") || !strings.Contains(err.Error(), `source namespace "ns-a" must exist`) {
+		t.Fatalf("Rollback() error = %v, want the named ClusterExtension for this Subscription", err)
 	}
 }
 

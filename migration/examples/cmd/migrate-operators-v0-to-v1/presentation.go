@@ -11,28 +11,31 @@ import (
 // commandOutput is selected once per command. Its callbacks keep output-format
 // choices out of the migration, preview, and error-handling paths.
 type commandOutput struct {
-	scanStart       func(command string)
-	scanResults     func(command string, results []migration.OperatorScanResult) error
-	checkStart      func(target string)
-	checkResult     func(command, target string, result migration.OperatorScanResult) error
-	dryRunStart     func(target string)
-	dryRunChecks    func(target string, result migration.OperatorScanResult) error
-	dryRunPreview   func(opts, resourceOpts migration.Options, info *migration.MigrationInfo) error
-	dryRunDone      func(target string) error
-	convertStart    func(target string)
-	convertDone     func(target, name string) error
-	noTargets       func(command, message string) error
-	batchStart      func(command string, count int)
-	batchProcessing func(target string)
-	batchResult     func(command, target string, resultErr error) error
-	singleStart     func(command, target string)
-	singleResult    func(command, target string, resultErr error) error
-	fatalError      func(error)
+	scanStart            func(command string)
+	scanResults          func(command string, results []migration.OperatorScanResult) error
+	checkStart           func(target string)
+	checkResult          func(command, target string, result migration.OperatorScanResult) error
+	dryRunStart          func(target string)
+	dryRunChecks         func(target string, result migration.OperatorScanResult) error
+	dryRunPreview        func(opts, resourceOpts migration.Options, info *migration.MigrationInfo) error
+	dryRunDone           func(target string) error
+	convertStart         func(target string)
+	convertDone          func(target, name string) error
+	clusterExtensionName *string
+	noTargets            func(command, message string) error
+	batchStart           func(command string, count int)
+	batchProcessing      func(target string)
+	batchResult          func(command, target string, resultErr error) error
+	singleStart          func(command, target string)
+	singleResult         func(command, target string, resultErr error) error
+	fatalError           func(error)
 }
 
 func selectedCommandOutput() commandOutput {
 	formatter := selectedFormatter()
+	createdClusterExtension := new(string)
 	output := commandOutput{
+		clusterExtensionName: createdClusterExtension,
 		scanStart: func(command string) {
 			message := "Scanning all Subscriptions..."
 			if command == "convert" {
@@ -80,8 +83,9 @@ func selectedCommandOutput() commandOutput {
 		convertStart: func(target string) {
 			fmt.Printf("\n%s%s🔄 Migrating %s to OLMv1...%s\n", colorBold, colorCyan, target, colorReset)
 		},
-		convertDone: func(_, name string) error {
-			banner(fmt.Sprintf("Migration complete! %s is now managed by OLMv1", name))
+		convertDone: func(target, name string) error {
+			banner(fmt.Sprintf("Migration complete! %s is now managed by OLMv1 as ClusterExtension %s", target, name))
+			fmt.Printf("  Roll back with: rollback %s --acknowledge-installed\n", name)
 			fmt.Println()
 			return nil
 		},
@@ -99,8 +103,10 @@ func selectedCommandOutput() commandOutput {
 			if command == "convert" {
 				if resultErr != nil {
 					fail(fmt.Sprintf("%s: %v", target, resultErr))
+				} else if name := *createdClusterExtension; name != "" {
+					success(fmt.Sprintf("%s is now ClusterExtension %s; roll back with: rollback %s --acknowledge-installed", target, name, name))
 				}
-				return nil // successful conversion already reports progress
+				return nil
 			}
 			if resultErr != nil {
 				fail(fmt.Sprintf("%s: %v", target, resultErr))
@@ -157,8 +163,10 @@ func selectedCommandOutput() commandOutput {
 			return formatter.WriteRecord(os.Stdout, resultRecord("convert", target, nil))
 		}
 		output.convertStart = func(string) {}
-		output.convertDone = func(target, _ string) error {
-			return formatter.WriteRecord(os.Stdout, resultRecord("convert", target, nil))
+		output.convertDone = func(target, name string) error {
+			record := resultRecord("convert", target, nil)
+			record.Data = convertResultData{ClusterExtension: name}
+			return formatter.WriteRecord(os.Stdout, record)
 		}
 		output.noTargets = func(command, message string) error {
 			return formatter.WriteRecord(os.Stdout, outputRecord{Type: "result", Command: command, Status: migration.ProgressCompleted, Message: message})
@@ -166,7 +174,11 @@ func selectedCommandOutput() commandOutput {
 		output.batchStart = func(string, int) {}
 		output.batchProcessing = func(string) {}
 		output.batchResult = func(command, target string, resultErr error) error {
-			return formatter.WriteRecord(os.Stdout, resultRecord(command, target, resultErr))
+			record := resultRecord(command, target, resultErr)
+			if command == "convert" && resultErr == nil && *createdClusterExtension != "" {
+				record.Data = convertResultData{ClusterExtension: *createdClusterExtension}
+			}
+			return formatter.WriteRecord(os.Stdout, record)
 		}
 		output.singleStart = func(string, string) {}
 		output.singleResult = func(command, target string, resultErr error) error {
@@ -182,4 +194,9 @@ func selectedCommandOutput() commandOutput {
 
 func resultRecord(command, target string, resultErr error) outputRecord {
 	return clioutput.ResultRecord(command, target, resultErr)
+}
+
+// convertResultData names the ClusterExtension a successful convert created.
+type convertResultData struct {
+	ClusterExtension string `json:"clusterExtension"`
 }

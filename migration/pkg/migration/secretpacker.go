@@ -171,6 +171,8 @@ func (p *secretPacker) secretNameFromData(data map[string][]byte) string {
 		h.Write([]byte(k))
 		h.Write(data[k])
 	}
+	// Secret names are DNS subdomain names and may be 253 characters. Keep the
+	// full revision name so two long targets that share a prefix stay distinct.
 	return fmt.Sprintf("%s-%x", p.RevisionName, h.Sum(nil)[:8])
 }
 

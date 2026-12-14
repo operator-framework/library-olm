@@ -45,7 +45,7 @@ func (m *Migrator) ensureClusterObjectDeploymentCRD(ctx context.Context) error {
 }
 
 // prepareClusterObjectDeployment validates names and rejects occupied revision groups.
-func (m *Migrator) prepareClusterObjectDeployment(ctx context.Context, name string) error {
+func (m *Migrator) prepareClusterObjectDeployment(ctx context.Context, name string, occupied map[string]deploymentOccupant) error {
 	if len(name) > 52 || !deploymentNamePattern.MatchString(name) {
 		return fmt.Errorf("ClusterObjectDeployment name %q must be 1–52 lowercase letters, digits or hyphens, starting with a letter and ending with a letter or digit", name)
 	}
@@ -60,8 +60,38 @@ func (m *Migrator) prepareClusterObjectDeployment(ctx context.Context, name stri
 	}
 	// An existing group must not be taken over merely because its deployment
 	// is absent. Check conflicting labels and names too, before any OLMv0 objects are deleted.
+	// Reuse the inventory name selection already loaded when this migration has one.
+	if occupied != nil {
+		if state, taken := occupied[name]; taken {
+			objectName := state.revision
+			if objectName == "" {
+				objectName = name
+			}
+			return fmt.Errorf("ClusterObjectSet %s already occupies migration group %s", objectName, name)
+		}
+		return nil
+	}
 	var revisions ocv1.ClusterObjectSetList
 	if err := m.Client.List(ctx, &revisions); err != nil {
+		return fmt.Errorf("check migration revision group: %w", err)
+	}
+	for _, revision := range revisions.Items {
+		if revision.Spec.Group == name || revision.Labels[LabelOwnerName] == name || revision.Name == name+"-1" {
+			return fmt.Errorf("ClusterObjectSet %s already occupies migration group %s", revision.Name, name)
+		}
+	}
+	return nil
+}
+
+// ensureRevisionGroupAvailable lists ClusterObjectSets again for one already
+// chosen name. Name selection may reuse an earlier inventory, but staging must
+// see a group that appeared after that list.
+func (m *Migrator) ensureRevisionGroupAvailable(ctx context.Context, name string) error {
+	var revisions ocv1.ClusterObjectSetList
+	if err := m.Client.List(ctx, &revisions); err != nil {
+		if apimeta.IsNoMatchError(err) {
+			return nil
+		}
 		return fmt.Errorf("check migration revision group: %w", err)
 	}
 	for _, revision := range revisions.Items {
@@ -411,8 +441,8 @@ func buildClusterObjectDeployment(opts Options, info *MigrationInfo, phases []*o
 // An existing target annotated for this Subscription is an error. That includes
 // a collision suffix and a name chosen earlier with --ce-name. A suffix is used
 // only when an earlier generated name belongs to an unrelated object. A legal
-// name already chosen by an earlier operator in this batch dry-run is the same
-// error a live batch reports: the ClusterExtension already exists.
+// name already chosen by an earlier operator in this batch dry-run stops the
+// preview. Nothing has been created, so the error says that name is already planned.
 func (m *Migrator) ensureValidClusterExtensionName(ctx context.Context, opts Options) (Options, error) {
 	opts.ApplyDefaults()
 	subRef := fmt.Sprintf("%s/%s", opts.SubscriptionNamespace, opts.SubscriptionName)
@@ -420,14 +450,16 @@ func (m *Migrator) ensureValidClusterExtensionName(ctx context.Context, opts Opt
 	if err != nil {
 		return opts, err
 	}
+	opts.deploymentNames = occupied
 	if err := existingOwnedTargetError(occupied, subRef); err != nil {
 		return opts, err
 	}
 	current := opts.ClusterExtensionName
 	if deploymentNameValid(current) {
 		if slices.Contains(opts.ReservedTargetNames, current) {
-			return opts, fmt.Errorf("ClusterExtension %s already exists", current)
+			return opts, fmt.Errorf("ClusterExtension %s is already planned by an earlier operator in this dry-run", current)
 		}
+		m.ResolvedClusterExtensionName = opts.ClusterExtensionName
 		return opts, nil
 	}
 	unique, err := uniqueDeploymentName(fallbackDeploymentName(current), subRef, occupied, opts.ReservedTargetNames)
@@ -435,6 +467,7 @@ func (m *Migrator) ensureValidClusterExtensionName(ctx context.Context, opts Opt
 		return opts, err
 	}
 	opts.ClusterExtensionName = unique
+	m.ResolvedClusterExtensionName = unique
 	m.progress(ProgressEvent{
 		Step:    ProgressStepPrepare,
 		Status:  ProgressNote,
@@ -469,18 +502,36 @@ func fallbackDeploymentName(name string) string {
 // matchesSanitizedDeploymentName reports whether actual is a name
 // uniqueDeploymentName can select for requested. The first candidate is the
 // ext- form. Later candidates are the collision suffixes -2 through -50.
+// A 52-character candidate that already ends in one of those suffixes is not
+// counted twice. The search then uses -51 so 50 distinct names remain.
+// A shorter name never receives -51.
 func matchesSanitizedDeploymentName(requested, actual string) bool {
-	base := fallbackDeploymentName(requested)
-	for n := 1; n <= 50; n++ {
-		suffix := ""
-		if n > 1 {
-			suffix = fmt.Sprintf("-%d", n)
-		}
-		if fitDeploymentName(base, suffix) == actual {
+	for _, candidate := range deploymentNameCandidates(fallbackDeploymentName(requested)) {
+		if candidate == actual {
 			return true
 		}
 	}
 	return false
+}
+
+// deploymentNameCandidates returns up to 50 distinct legal names derived from
+// base. The search stops at the first 50 unique names and does not go past -51.
+func deploymentNameCandidates(base string) []string {
+	candidates := make([]string, 0, 50)
+	seen := make(map[string]struct{}, 50)
+	for n := 1; len(candidates) < 50 && n <= 51; n++ {
+		suffix := ""
+		if n > 1 {
+			suffix = fmt.Sprintf("-%d", n)
+		}
+		candidate := fitDeploymentName(base, suffix)
+		if _, ok := seen[candidate]; ok {
+			continue
+		}
+		seen[candidate] = struct{}{}
+		candidates = append(candidates, candidate)
+	}
+	return candidates
 }
 
 // uniqueDeploymentName returns the first legal candidate that no other object
@@ -507,41 +558,52 @@ func uniqueDeploymentName(base, subRef string, occupied map[string]deploymentOcc
 	if err := existingOwnedTargetError(seen, subRef); err != nil {
 		return "", err
 	}
-	free := ""
-	for n := 1; n <= 50; n++ {
-		suffix := ""
-		if n > 1 {
-			suffix = fmt.Sprintf("-%d", n)
-		}
-		candidate := fitDeploymentName(base, suffix)
-		if _, taken := seen[candidate]; !taken && free == "" {
-			free = candidate
+	for _, candidate := range deploymentNameCandidates(base) {
+		if _, taken := seen[candidate]; !taken {
+			return candidate, nil
 		}
 	}
-	if free == "" {
-		return "", fmt.Errorf("no available migration target name based on %q", base)
-	}
-	return free, nil
+	return "", fmt.Errorf("no available migration target name based on %q; pass --ce-name to choose a ClusterExtension name", base)
 }
 
 // existingOwnedTargetError reports every target already annotated for subRef.
 // Names are sorted so the error stays stable when several targets match.
+// The remedy depends on what was left behind. A ClusterExtension owned by this
+// Subscription can be rolled back. A ClusterObjectDeployment without one may
+// hold the only backup, so the error says to preserve it rather than delete it.
 func existingOwnedTargetError(occupied map[string]deploymentOccupant, subRef string) error {
-	var names []string
+	var names, extensions, deployments []string
 	for name, state := range occupied {
-		if state.owned {
-			names = append(names, name)
+		if !state.owned {
+			continue
+		}
+		names = append(names, name)
+		if state.extensionOwned {
+			extensions = append(extensions, name)
+		}
+		if state.deploymentOwned {
+			deployments = append(deployments, name)
 		}
 	}
 	slices.Sort(names)
+	slices.Sort(extensions)
+	slices.Sort(deployments)
+	var base string
 	switch len(names) {
 	case 0:
 		return nil
 	case 1:
-		return fmt.Errorf("migration target %s already exists for Subscription %s", names[0], subRef)
+		base = fmt.Sprintf("migration target %s already exists for Subscription %s", names[0], subRef)
 	default:
-		return fmt.Errorf("migration targets %s already exist for Subscription %s", strings.Join(names, ", "), subRef)
+		base = fmt.Sprintf("migration targets %s already exist for Subscription %s", strings.Join(names, ", "), subRef)
 	}
+	if len(extensions) > 0 {
+		return fmt.Errorf("%s; rollback or cleanup ClusterExtension %s", base, strings.Join(extensions, ", "))
+	}
+	if len(deployments) > 0 {
+		return fmt.Errorf("%s; no ClusterExtension exists. Preserve the backup and managed resources in ClusterObjectDeployment %s before releasing it, then retry", base, strings.Join(deployments, ", "))
+	}
+	return fmt.Errorf("%s", base)
 }
 
 func fitDeploymentName(base, suffix string) string {
@@ -566,8 +628,17 @@ func fitDeploymentName(base, suffix string) string {
 
 // deploymentOccupant records a name that already has a migration object.
 // owned is true when one of those objects is annotated for the source Subscription.
+// revision is the ClusterObjectSet object name when the key came from a revision.
+// extension and deployment record which object kinds were seen under this name.
+// extensionOwned and deploymentOwned stay separate so a shared name does not
+// attribute one Subscription's ClusterExtension to another Subscription's deployment.
 type deploymentOccupant struct {
-	owned bool
+	owned           bool
+	revision        string
+	extension       bool
+	deployment      bool
+	extensionOwned  bool
+	deploymentOwned bool
 }
 
 // deploymentNameIndex records every ClusterExtension, ClusterObjectDeployment,
@@ -578,13 +649,23 @@ type deploymentOccupant struct {
 // means the name is taken.
 func (m *Migrator) deploymentNameIndex(ctx context.Context, subRef string) (map[string]deploymentOccupant, error) {
 	index := map[string]deploymentOccupant{}
-	note := func(name string, annotations map[string]string) {
+	note := func(name string, annotations map[string]string, revision string, extension, deployment bool) {
 		if name == "" {
 			return
 		}
 		state := index[name]
-		if subRef != "" && annotations[MigratedFromSubscriptionAnnotation] == subRef {
-			state.owned = true
+		owned := subRef != "" && annotations[MigratedFromSubscriptionAnnotation] == subRef
+		if extension {
+			state.extension = true
+			state.extensionOwned = state.extensionOwned || owned
+		}
+		if deployment {
+			state.deployment = true
+			state.deploymentOwned = state.deploymentOwned || owned
+		}
+		state.owned = state.owned || owned
+		if revision != "" {
+			state.revision = revision
 		}
 		index[name] = state
 	}
@@ -596,7 +677,7 @@ func (m *Migrator) deploymentNameIndex(ctx context.Context, subRef string) (map[
 		}
 	} else {
 		for _, extension := range extensions.Items {
-			note(extension.Name, extension.Annotations)
+			note(extension.Name, extension.Annotations, "", true, false)
 		}
 	}
 
@@ -607,7 +688,7 @@ func (m *Migrator) deploymentNameIndex(ctx context.Context, subRef string) (map[
 		}
 	} else {
 		for _, deployment := range deployments.Items {
-			note(deployment.Name, deployment.Annotations)
+			note(deployment.Name, deployment.Annotations, "", false, true)
 		}
 	}
 
@@ -618,12 +699,14 @@ func (m *Migrator) deploymentNameIndex(ctx context.Context, subRef string) (map[
 		}
 	} else {
 		for _, revision := range revisions.Items {
-			note(revision.Spec.Group, revision.Annotations)
+			note(revision.Spec.Group, revision.Annotations, revision.Name, false, false)
 			if revision.Labels != nil {
-				note(revision.Labels[LabelOwnerName], revision.Annotations)
+				note(revision.Labels[LabelOwnerName], revision.Annotations, revision.Name, false, false)
 			}
 			if strings.HasSuffix(revision.Name, "-1") {
-				note(strings.TrimSuffix(revision.Name, "-1"), revision.Annotations)
+				// The object name is not a second migration target. Marking the
+				// trimmed name occupied must not copy this revision's owner.
+				note(strings.TrimSuffix(revision.Name, "-1"), nil, revision.Name, false, false)
 			}
 		}
 	}

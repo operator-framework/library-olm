@@ -55,6 +55,18 @@ func TestSecretPackerSplitsLargeBundleAcrossSecrets(t *testing.T) {
 	}
 }
 
+func TestSecretNameFitsDNSLabel(t *testing.T) {
+	short := (&secretPacker{RevisionName: "example"}).secretNameFromData(map[string][]byte{"k": []byte("v")})
+	if len(short) != len("example")+1+16 || !strings.HasPrefix(short, "example-") {
+		t.Fatalf("short secret name = %q", short)
+	}
+	revision := strings.Repeat("a", 52)
+	long := (&secretPacker{RevisionName: revision}).secretNameFromData(map[string][]byte{"k": []byte("v")})
+	if long != revision+short[len("example"):] {
+		t.Fatalf("long secret name = %q", long)
+	}
+}
+
 // TestSecretPackerCompressesOversizedObject checks compression preserves a manifest that exceeds the uncompressed size limit.
 func TestSecretPackerCompressesOversizedObject(t *testing.T) {
 	payload := strings.Repeat("x", gzipThreshold+1)

@@ -143,16 +143,10 @@ func runConvert(cmd *cobra.Command, args []string) error { //nolint:nestif
 			m.Progress = progressFuncFor("convert", opts.SubscriptionNamespace+"/"+opts.SubscriptionName)
 			return m.Migrate(ctx, opts)
 		}, func(opts migration.Options) error {
-			opts.ReservedTargetNames = append([]string(nil), reserved...)
-			planned, err := runConvertDryRun(cmd, m, opts)
-			if err != nil {
-				return err
-			}
-			if planned != "" {
-				reserved = append(reserved, planned)
-			}
-			return nil
-		})
+			return previewBatchTarget(&reserved, opts, func(opts migration.Options) (string, error) {
+				return runConvertDryRun(cmd, m, opts)
+			})
+		}, func() string { return m.ResolvedClusterExtensionName })
 	}
 
 	// Single operator
@@ -200,7 +194,21 @@ func runConvert(cmd *cobra.Command, args []string) error { //nolint:nestif
 	if err := progressError(); err != nil {
 		return err
 	}
-	return output.convertDone(target, operatorName)
+	return output.convertDone(target, m.ResolvedClusterExtensionName)
+}
+
+// previewBatchTarget gives each dry-run the names already planned in this batch
+// and records the name returned by preview only after that preview succeeds.
+func previewBatchTarget(reserved *[]string, opts migration.Options, preview func(migration.Options) (string, error)) error {
+	opts.ReservedTargetNames = append([]string(nil), (*reserved)...)
+	planned, err := preview(opts)
+	if err != nil {
+		return err
+	}
+	if planned != "" {
+		*reserved = append(*reserved, planned)
+	}
+	return nil
 }
 
 func runConvertDryRun(cmd *cobra.Command, m *migration.Migrator, opts migration.Options) (string, error) {
