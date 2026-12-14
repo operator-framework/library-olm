@@ -32,7 +32,7 @@ func TestConvertBatchFailsWhenProgressCannotBeWritten(t *testing.T) {
 			progressFuncFor("convert", "operators/widget")(migration.ProgressEvent{Step: migration.ProgressStepProfile, Status: migration.ProgressStarted})
 			return nil
 		},
-		func(migration.Options) error { t.Fatal("unexpected preview"); return nil })
+		func(migration.Options) error { t.Fatal("unexpected preview"); return nil }, nil)
 	if !errors.Is(err, cause) {
 		t.Fatalf("batch error = %v, want progress write failure", err)
 	}
@@ -57,7 +57,7 @@ func TestConvertBatchJSONLines(t *testing.T) {
 	results := []migration.OperatorScanResult{{SubscriptionName: "widget", SubscriptionNamespace: "operators", Status: migration.OperatorStatusEligible}}
 	if err := convertBatch(t.Context(), results, migration.Options{}, false, false,
 		func(context.Context, migration.Options) error { return nil },
-		func(migration.Options) error { t.Fatal("unexpected preview"); return nil }); err != nil {
+		func(migration.Options) error { t.Fatal("unexpected preview"); return nil }, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := writer.Close(); err != nil {
@@ -94,7 +94,7 @@ func TestConvertBatchDryRunJSONLinesIncludesResult(t *testing.T) {
 		func(context.Context, migration.Options) error { t.Fatal("dry-run invoked migration"); return nil },
 		func(migration.Options) error {
 			return writeOutputRecord(outputRecord{Type: "dry-run", Command: "convert", Target: "operators/widget"})
-		}); err != nil {
+		}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := writer.Close(); err != nil {
@@ -139,7 +139,7 @@ func TestConvertBatchSafety(t *testing.T) {
 		{name: "stop at first failure", fail: true, want: []string{"first"}},
 		{name: "continue and retain first failure", continueOnError: true, fail: true, want: []string{"first", "second", "third"}},
 		{name: "preview never migrates", dryRun: true, want: []string{"first", "second", "third"}},
-		{name: "preview stops on failure", dryRun: true, fail: true, want: []string{"first"}},
+		{name: "preview reports failure and continues", dryRun: true, fail: true, want: []string{"first", "second", "third"}},
 		{name: "preview continues on failure", dryRun: true, continueOnError: true, fail: true, want: []string{"first", "second", "third"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -172,7 +172,7 @@ func TestConvertBatchSafety(t *testing.T) {
 						t.Fatal("conversion invoked preview")
 					}
 					return action(opts)
-				})
+				}, nil)
 			if tc.fail && !errors.Is(err, firstFailure) || !tc.fail && err != nil {
 				t.Fatalf("batch error: %v", err)
 			}
@@ -187,7 +187,7 @@ func TestBatchWithNoEligibleOperators(t *testing.T) {
 	for _, results := range [][]migration.OperatorScanResult{nil, {{Status: migration.OperatorStatusConflict}}} {
 		err := convertBatch(t.Context(), results, migration.Options{}, false, false,
 			func(context.Context, migration.Options) error { t.Fatal("unexpected migration"); return nil },
-			func(migration.Options) error { t.Fatal("unexpected preview"); return nil })
+			func(migration.Options) error { t.Fatal("unexpected preview"); return nil }, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -208,5 +208,110 @@ func TestBatchSummaryOrdering(t *testing.T) {
 			t.Fatalf("incorrect section ordering: %s", report.String())
 		}
 		previous = index
+	}
+}
+
+func TestConvertBatchNamesCreatedClusterExtension(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalStdout, originalMode := os.Stdout, outputMode
+	os.Stdout, outputMode = writer, clioutput.Text
+	t.Cleanup(func() {
+		os.Stdout, outputMode = originalStdout, originalMode
+		_ = reader.Close()
+		_ = writer.Close()
+	})
+
+	results := []migration.OperatorScanResult{{SubscriptionName: "3scale-community-operator", SubscriptionNamespace: "openshift-operators", Status: migration.OperatorStatusEligible}}
+	if err := convertBatch(t.Context(), results, migration.Options{}, false, false,
+		func(context.Context, migration.Options) error { return nil },
+		func(migration.Options) error { t.Fatal("unexpected preview"); return nil },
+		func() string { return "ext-3scale-community-operator" }); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	output, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(output)
+	for _, want := range []string{"ClusterExtension ext-3scale-community-operator", "migrate-operators-v0-to-v1 rollback ext-3scale-community-operator --acknowledge-installed"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("batch output %q missing %q", text, want)
+		}
+	}
+}
+
+// TestConvertBatchDryRunThreadsReservedNames verifies that the reserved-name
+// slice wired in runConvert reaches previewBatchTarget correctly: the second
+// operator's preview sees the first operator's planned name as reserved so a
+// collision is detected even before any ClusterExtension is created.
+func TestConvertBatchDryRunThreadsReservedNames(t *testing.T) {
+	var seen [][]string
+	var reserved []string
+	results := []migration.OperatorScanResult{
+		{SubscriptionName: "op-a", SubscriptionNamespace: "ns", Status: migration.OperatorStatusEligible},
+		{SubscriptionName: "op-b", SubscriptionNamespace: "ns", Status: migration.OperatorStatusEligible},
+	}
+	err := convertBatch(t.Context(), results, migration.Options{}, true, false,
+		func(context.Context, migration.Options) error { t.Fatal("dry-run invoked migration"); return nil },
+		func(opts migration.Options) error {
+			return previewBatchTarget(&reserved, opts, func(opts migration.Options) (string, error) {
+				seen = append(seen, append([]string(nil), opts.ReservedTargetNames...))
+				return opts.SubscriptionName, nil
+			})
+		}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 2 {
+		t.Fatalf("preview called %d times, want 2", len(seen))
+	}
+	if len(seen[0]) != 0 {
+		t.Fatalf("first preview saw reserved names %v, want none", seen[0])
+	}
+	if !reflect.DeepEqual(seen[1], []string{"op-a"}) {
+		t.Fatalf("second preview saw reserved names %v, want [op-a]", seen[1])
+	}
+}
+
+func TestConvertBatchJSONNamesCreatedClusterExtension(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalStdout, originalMode := os.Stdout, outputMode
+	os.Stdout, outputMode = writer, "jsonl"
+	t.Cleanup(func() {
+		os.Stdout, outputMode = originalStdout, originalMode
+		_ = reader.Close()
+		_ = writer.Close()
+	})
+
+	results := []migration.OperatorScanResult{{SubscriptionName: "widget", SubscriptionNamespace: "operators", Status: migration.OperatorStatusEligible}}
+	if err := convertBatch(t.Context(), results, migration.Options{}, false, false,
+		func(context.Context, migration.Options) error { return nil },
+		func(migration.Options) error { t.Fatal("unexpected preview"); return nil },
+		func() string { return "ext-widget" }); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	output, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record outputRecord
+	if err := json.Unmarshal(output, &record); err != nil {
+		t.Fatalf("batch output is not one JSON record: %q: %v", output, err)
+	}
+	data, ok := record.Data.(map[string]any)
+	if !ok || data["clusterExtension"] != "ext-widget" {
+		t.Fatalf("batch result data = %#v", record.Data)
 	}
 }

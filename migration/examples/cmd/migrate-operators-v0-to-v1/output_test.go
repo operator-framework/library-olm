@@ -297,3 +297,59 @@ func TestScanResultDataKeepsStructuredDiagnostics(t *testing.T) {
 		}
 	}
 }
+
+func TestConvertDoneNamesCreatedClusterExtension(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStdout, oldMode := os.Stdout, outputMode
+	os.Stdout, outputMode = writer, clioutput.Text
+	t.Cleanup(func() {
+		os.Stdout, outputMode = oldStdout, oldMode
+		_ = reader.Close()
+		_ = writer.Close()
+	})
+
+	if err := selectedCommandOutput().convertDone("openshift-operators/3scale-community-operator", "ext-3scale-community-operator"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	output, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(output)
+	for _, want := range []string{
+		"openshift-operators/3scale-community-operator is now managed by OLMv1 as ClusterExtension ext-3scale-community-operator",
+		"migrate-operators-v0-to-v1 rollback ext-3scale-community-operator --acknowledge-installed",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("completion output %q missing %q", text, want)
+		}
+	}
+}
+
+func TestConvertDoneJSONNamesCreatedClusterExtension(t *testing.T) {
+	formatter := &recordingFormatter{}
+	oldMode, oldFormats := outputMode, outputFormats
+	outputFormats = clioutput.NewRegistry()
+	outputFormats.Register("test", formatter)
+	outputMode = "test"
+	t.Cleanup(func() {
+		outputMode, outputFormats = oldMode, oldFormats
+	})
+
+	if err := selectedCommandOutput().convertDone("openshift-operators/3scale-community-operator", "ext-3scale-community-operator"); err != nil {
+		t.Fatal(err)
+	}
+	if len(formatter.records) != 1 {
+		t.Fatalf("records = %#v", formatter.records)
+	}
+	data, ok := formatter.records[0].Data.(convertResultData)
+	if !ok || data.ClusterExtension != "ext-3scale-community-operator" || formatter.records[0].Target != "openshift-operators/3scale-community-operator" {
+		t.Fatalf("convert result = %#v", formatter.records[0])
+	}
+}

@@ -16,10 +16,10 @@ API groups referenced:
 **R1.1 — Library API.** A Go package exposes, at minimum:
 - `ScanAll(ctx)` → all OLMv0 `Subscription`s classified into the four `OperatorStatus` states (R1.3), including a per-operator catalog-availability check.
 - `Check(ctx, opts)` → run all readiness & compatibility checks for one operator; no cluster mutations.
-- `Gather(ctx, opts)` → collect and return everything that would be migrated; no cluster mutations (backs the CLI `convert --dry-run`).
-- `Migrate(ctx, opts)` → perform the full migration (phased, with recovery); backs the CLI `convert`.
-- `Rollback(ctx, opts)` → restore an operator to OLMv0 management.
-- `Cleanup(ctx, opts)` → finish a partial migration (Conflict state).
+- `Gather(ctx, opts)` → collect and return everything that would be migrated, including the prepared ClusterExtension name; no cluster mutations (backs the CLI `convert --dry-run`). A Subscription name that ClusterObjectDeployment rejects is replaced with the same sanitized name `Migrate` would create.
+- `Migrate(ctx, opts)` → perform the full migration (phased, with recovery); backs the CLI `convert`. The target name is resolved before OLMv0 resources are deleted.
+- `Rollback(ctx, opts)` → restore an operator to OLMv0 management. A caller that supplies only a ClusterExtension name uses that name. A Subscription lookup uses the migrated-from annotation. No match, or more than one match, is an error. An explicit name is honored even when it equals the Subscription name, and it must be annotated for that Subscription.
+- `Cleanup(ctx, opts)` → finish a partial migration (Conflict state). It resolves the ClusterExtension with the same rules as `Rollback`.
 - A separate catalog-migration API for `CatalogSource` → `ClusterCatalog`.
   `CatalogMigrator.Progress` uses the same typed `ProgressEvent` callback as operator migration;
   its existing per-source result slice remains the authoritative outcome report.
@@ -70,7 +70,10 @@ per-source outcome, reason, and informational notes. Library callers can use the
 progress callback and `migration/pkg/clioutput` rendering utilities.
 Both CLIs must exit nonzero when progress output cannot be written in text or
 JSONL mode. The operator CLI must not emit a successful check, scan, or conversion
-result after a progress-write failure. A catalog progress-write failure must
+result after a progress-write failure. A successful `convert` names the
+ClusterExtension it created, in the text completion line and in the JSONL result
+`data.clusterExtension` field, and text also prints the matching `rollback` command.
+`convert --all` does the same for each operator that succeeds. A catalog progress-write failure must
 cause a nonzero exit even when no CatalogSources were found; per-source result
 reporting remains otherwise unchanged.
 
@@ -82,11 +85,16 @@ printed in order: **Conflict** (warn prominently; never auto-migrate) → **Inel
 (reason per operator) → **AlreadyMigrated** → **Eligible**. `convert --all` then migrates
 the Eligible operators sequentially. Eligibility classification applies the supplied
 `--acknowledge-*` overrides before selecting operators. Because `--all` scans every
-namespace and uses each Subscription name for its CE, it rejects `-n/--namespace` and
-`--ce-name` rather than silently ignoring them.
+namespace, it rejects `-n/--namespace` and `--ce-name` rather than silently ignoring
+them. Each Eligible operator uses its own resolved ClusterExtension name. `convert --all
+--dry-run` remembers names already planned in that preview, so a later operator does not
+show a name the live batch would not use. A legal name already planned in that preview is
+an error for that operator, and the error says the name is already planned.
 
 **R1.5 — Batch failure handling.** `convert --all` stops on the first failure by default;
 pass `--continue-on-error` to log the failure and continue with the remaining operators.
+`convert --all --dry-run` reports each operator's error and continues, then exits non-zero
+if any preview failed.
 
 **R1.6 — Non-interactive.** No prompts. `convert --dry-run` is the preview mechanism; all
 overrides are explicit `--acknowledge-*` flags.
@@ -175,7 +183,10 @@ Use the current revision object union (`type: InlineManifest` with `inlineManife
 or `type: SecretReference` with `secretRef`). COS and COD are experimental APIs;
 compatibility with older COS/COD schemas and COS `Succeeded`/`Available` conditions is not supported. COS completion uses `status.completedAt`, and workload readiness uses `Ready=True`. Install a controller
 with matching API definitions before migration. The COS and COD prerequisites must reject deleting CRDs and schemas that prune inline manifests or Secret-reference name, namespace, and key fields. Check the served COS/COD schemas for typed revision entries during readiness and preflight; reject incompatible definitions before any OLMv0 mutation.
-Reject existing deployments/revision groups before destructive work. Rollback must stop the
+Reject existing deployments/revision groups before destructive work. Finding a prior
+migration target under a different name requires permission to list
+ClusterExtensions, ClusterObjectDeployments, and ClusterObjectSets. One
+migration reads that inventory once, and later preparation and creation reuse it. Rollback must stop the
 deployment with orphan deletion before removing revisions and restoring OLMv0 management.
 Persist verified deployment UIDs on the CE before deletion so late revisions with
 dangling references can be safely orphan-deleted, including on rollback retries.
@@ -286,7 +297,7 @@ Subscription + OperatorGroup inputs above.
 
 | CE field | Source | Notes |
 |---|---|---|
-| `metadata.name` | Subscription name (default; `--ce-name` override) | |
+| `metadata.name` | Resolved ClusterExtension name | The Subscription name when it is a legal ClusterObjectDeployment name: 1–52 characters, starting with a letter, then lowercase letters, digits, or hyphens. Otherwise illegal characters are removed, `ext-` is added when the result would not start with a letter, and `-2` through `-50` avoids an unrelated occupant. A 52-character candidate that already ends in one of those suffixes is not counted twice; the search then uses `-51` so 50 distinct names remain. A shorter name never receives `-51`. When every distinct name is taken, the error says to pass `--ce-name`. A legal name already planned by an earlier operator in the same dry-run is reported as planned, because that ClusterExtension has not been created. `--ce-name` overrides the requested name. A target already annotated for this Subscription, including one created under a different name, is an error. If only a ClusterObjectDeployment remains, the error says to preserve its backup and managed resources before releasing it and retrying. Finding a prior target requires list permission on ClusterExtensions, ClusterObjectDeployments, and ClusterObjectSets; one migration reads that inventory once and reuses it. |
 | `metadata.annotations` | migration metadata | See R2.5 (`migrated-from-subscription`, `migration-subscription-backup`, `acknowledged-*`). |
 | `spec.namespace` | Subscription namespace (default), `--install-namespace`, or omitted by `--system-managed-install-namespace` | The default and explicit namespace are immutable. For a different explicit namespace, migration creates or updates the target, copies PSA and SCC-sync labels, and rewrites collected namespaced resources. An existing target must explicitly declare an equal or less restrictive PSA `enforce` level when the source declares one; migration fails closed rather than infer an unknown cluster PSA default. The explicit system-managed mode is supported only by an installed experimental CRD whose schema makes the field optional; it omits the field, prepares the bundle-metadata namespace for COS ordering, and lets OLMv1 manage it. |
 | `spec.serviceAccount` | **do not set** | Deprecated and **ignored** in current OLMv1 (operator-controller uses its own cluster-admin SA). The RFC/prototype `<ce>-installer` SA concept is obsolete — do not create or set it. |

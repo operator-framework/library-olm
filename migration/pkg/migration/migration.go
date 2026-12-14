@@ -88,6 +88,10 @@ func (m *Migrator) Migrate(ctx context.Context, opts Options) error {
 
 // migrate runs preflight, backup, staging, handoff, and cleanup while reporting progress.
 func (m *Migrator) migrate(ctx context.Context, opts Options, nextStep func(ProgressStep, string)) error {
+	opts, err := m.ensureValidClusterExtensionName(ctx, opts)
+	if err != nil {
+		return err
+	}
 	_, csv, ip, err := m.GetCSVAndInstallPlan(ctx, opts)
 	if err != nil {
 		return fmt.Errorf("failed to profile operator: %w", err)
@@ -250,11 +254,17 @@ func (m *Migrator) migrate(ctx context.Context, opts Options, nextStep func(Prog
 // and resolves where SecretPacker data belongs. Gather and Migrate validate the
 // prepared revision through server-side dry run before removing OLMv0 management.
 func (m *Migrator) PrepareClusterObjectSet(ctx context.Context, opts Options) (Options, error) {
-	opts.ApplyDefaults()
+	if opts.deploymentNames == nil {
+		var err error
+		opts, err = m.ensureValidClusterExtensionName(ctx, opts)
+		if err != nil {
+			return opts, err
+		}
+	}
 	if err := m.ensureClusterExtensionAbsent(ctx, opts.ClusterExtensionName); err != nil {
 		return opts, err
 	}
-	if err := m.prepareClusterObjectDeployment(ctx, opts.ClusterExtensionName); err != nil {
+	if err := m.prepareClusterObjectDeployment(ctx, opts.ClusterExtensionName, opts.deploymentNames); err != nil {
 		return opts, err
 	}
 	if opts.SystemManagedInstallNamespace {
@@ -612,6 +622,9 @@ func (m *Migrator) CreateClusterObjectSet(ctx context.Context, opts Options, inf
 // CreateMigrationResources creates the ClusterObjectDeployment and its ClusterExtension
 // as one recoverable operation. Its result reports whether a target COD may have
 // started reconciling, including when cleanup was requested after a failure.
+// opts.ClusterExtensionName must already be the prepared target. Migrate resolves
+// it before deleting the Subscription, and resolving it again here can fail after
+// that deletion without restoring OLMv0 management.
 func (m *Migrator) CreateMigrationResources(ctx context.Context, opts Options, info *MigrationInfo, backup *Backup) (MigrationResourcesResult, error) {
 	var err error
 	info, err = withStagingBackup(info, backup)
@@ -647,7 +660,13 @@ func (m *Migrator) CreateMigrationResources(ctx context.Context, opts Options, i
 func (m *Migrator) createMigrationDeployment(ctx context.Context, opts Options, info *MigrationInfo) (*createdMigrationResources, error) {
 	resources := &createdMigrationResources{}
 	opts.ApplyDefaults()
-	if err := m.prepareClusterObjectDeployment(ctx, opts.ClusterExtensionName); err != nil {
+	if err := m.prepareClusterObjectDeployment(ctx, opts.ClusterExtensionName, opts.deploymentNames); err != nil {
+		return resources, err
+	}
+	// The cached inventory keeps the chosen name stable. Recheck that one group
+	// immediately before staging so a ClusterObjectSet created after the first
+	// list is rejected while OLMv0 can still be restored.
+	if err := m.ensureRevisionGroupAvailable(ctx, opts.ClusterExtensionName); err != nil {
 		return resources, err
 	}
 	invocationMarker := string(uuid.NewUUID())

@@ -114,16 +114,23 @@ flag is set; CE carries the matching annotation.
   (primary: `Operator` CR `status.components.refs`; supplementary: `olm.owner` label query,
   ownerRef query, InstallPlan steps; dedup by GVK+ns+name — see R5) → create COD (wait
   for current-generation rollout completion and availability) → create CE → cleanup.
-  `--dry-run` previews without mutation. `--all` prints the four-section summary, then converts
-  each Eligible operator; `--continue-on-error` to keep going. Batch classification uses
+  `--dry-run` previews without mutation and shows the prepared ClusterExtension name,
+  including a sanitized name. When every generated name is taken, the error says to pass `--ce-name`. A successful convert names that ClusterExtension in
+  text and in the JSONL result, including the `rollback` command in text. `--all` prints the four-section summary, then converts
+  each Eligible operator; `--continue-on-error` keeps a live batch going. `--all --dry-run`
+  remembers planned names and continues after a per-target error. A legal name already
+  planned in that preview reports that the ClusterExtension is already planned. Batch classification uses
   the requested acknowledgment overrides; `-n` and `--ce-name` are rejected with `--all`.
-- `rollback <ce-name> | --all`: require `--acknowledge-installed` when CE is `Installed=True`;
-  add a rollback finalizer and start CE orphan deletion to stop new revisions,
+- `rollback <ce-name> | --all`: require `--acknowledge-installed` when CE is `Installed=True`.
+  A name-only request uses that ClusterExtension. A Subscription lookup requires exactly one
+  annotated match, and an explicit name is honored even when it equals the Subscription name.
+  Then add a rollback finalizer and start CE orphan deletion to stop new revisions,
   snapshot COS-controlled resource identities on CE, merge verified ownership from any revision
   created by an in-flight reconciliation before orphan-deleting it, wait for orphan propagation,
   release OLMv1 revision metadata from preserved resources, restore the Subscription from its
   backup annotation, then remove the CE finalizer.
 - `cleanup <ce-name> | --all`: for `Conflict`; delete Subscription (orphan) + `CleanupOLMv0Resources`.
+  It resolves the ClusterExtension with the same rules as rollback.
 - Fail operator commands on text or JSONL progress-write errors before reporting a
   successful check, scan, or conversion result.
 - CLI files under `migration/examples/cmd/migrate-operators-v0-to-v1/` (one file per verb).

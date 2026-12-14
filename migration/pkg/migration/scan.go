@@ -361,9 +361,16 @@ func EligibleFromScan(results []OperatorScanResult) []OperatorScanResult {
 
 // RollbackClusterExtension releases OLMv1 management and restores the Subscription.
 func (m *Migrator) RollbackClusterExtension(ctx context.Context, ceName string, acknowledgeInstalled bool) error {
+	return m.rollbackClusterExtension(ctx, ceName, acknowledgeInstalled, resolvedClusterExtension{})
+}
+
+func (m *Migrator) rollbackClusterExtension(ctx context.Context, ceName string, acknowledgeInstalled bool, resolved resolvedClusterExtension) error {
 	var ce ocv1.ClusterExtension
 	if err := m.Client.Get(ctx, client.ObjectKey{Name: ceName}, &ce); err != nil {
 		return fmt.Errorf("failed to get ClusterExtension %s: %w", ceName, err)
+	}
+	if err := rejectReplacedClusterExtension(&ce, resolved); err != nil {
+		return err
 	}
 
 	// Check if Installed=True and require acknowledgment
@@ -561,9 +568,16 @@ func (m *Migrator) RollbackClusterExtension(ctx context.Context, ceName string, 
 // CleanupConflict resolves a Conflict state: deletes the Subscription and OLMv0 artifacts,
 // leaving the ClusterExtension intact.
 func (m *Migrator) CleanupConflict(ctx context.Context, ceName string) error {
+	return m.cleanupConflict(ctx, ceName, resolvedClusterExtension{})
+}
+
+func (m *Migrator) cleanupConflict(ctx context.Context, ceName string, resolved resolvedClusterExtension) error {
 	var ce ocv1.ClusterExtension
 	if err := m.Client.Get(ctx, client.ObjectKey{Name: ceName}, &ce); err != nil {
 		return fmt.Errorf("failed to get ClusterExtension %s: %w", ceName, err)
+	}
+	if err := rejectReplacedClusterExtension(&ce, resolved); err != nil {
+		return err
 	}
 
 	subRef := ce.Annotations[MigratedFromSubscriptionAnnotation]
@@ -772,6 +786,8 @@ func dependentsWarning(packageName string, dependents []string) string {
 
 // Gather checks the target COD/COS prerequisites and collects everything that would
 // be migrated without making cluster mutations — backs convert --dry-run (R1.1).
+// MigrationInfo.ClusterExtensionName is the prepared target, so a preview shows
+// the same sanitized name that Migrate would create.
 func (m *Migrator) Gather(ctx context.Context, opts Options) (*MigrationInfo, error) {
 	opts.ApplyDefaults()
 	prepared, err := m.PrepareClusterObjectSet(ctx, opts)
@@ -785,20 +801,107 @@ func (m *Migrator) Gather(ctx context.Context, opts Options) (*MigrationInfo, er
 	if err := m.validateMigrationRevision(ctx, prepared, info); err != nil {
 		return nil, err
 	}
+	info.ClusterExtensionName = prepared.ClusterExtensionName
 	info.SystemNamespace = prepared.SystemNamespace
+	info.UseClusterObjectDeployment = true
 	return info, nil
+}
+
+// resolvedClusterExtension is the object identity captured during lookup.
+// uid and subRef are checked again before rollback or cleanup deletes anything,
+// so a replacement object with the same name is not treated as the resolved one.
+// An empty uid means the caller named an object that was not loaded here.
+type resolvedClusterExtension struct {
+	name   string
+	uid    string
+	subRef string
+}
+
+func rejectReplacedClusterExtension(ce *ocv1.ClusterExtension, resolved resolvedClusterExtension) error {
+	if resolved.uid != "" && string(ce.UID) != resolved.uid {
+		return fmt.Errorf("ClusterExtension %s was replaced after resolution", ce.Name)
+	}
+	if resolved.subRef != "" && ce.Annotations[MigratedFromSubscriptionAnnotation] != resolved.subRef {
+		return fmt.Errorf("ClusterExtension %s is not annotated for Subscription %s", ce.Name, resolved.subRef)
+	}
+	return nil
+}
+
+// resolveEffectiveCEName returns the ClusterExtension that migration actually
+// created. A caller that supplies only a ClusterExtension name, including CLI
+// rollback, gets that name as given. A Subscription lookup uses the
+// migrated-from annotation. An invalid explicit name is accepted only when the
+// annotated object is the sanitized form of that name, such as
+// ext-3scale-operator or ext-3scale-operator-2. When a Subscription is also
+// supplied, an explicit ClusterExtension name must carry that Subscription's
+// annotation, so rollback and cleanup do not follow another namespace. No
+// annotated match is an error. More than one annotated match is an error too.
+func (m *Migrator) resolveEffectiveCEName(ctx context.Context, opts Options) (resolvedClusterExtension, error) {
+	if opts.SubscriptionName == "" && opts.SubscriptionNamespace == "" && opts.ClusterExtensionName != "" {
+		return resolvedClusterExtension{name: opts.ClusterExtensionName}, nil
+	}
+	subRef := fmt.Sprintf("%s/%s", opts.SubscriptionNamespace, opts.SubscriptionName)
+	explicitTarget := opts.clusterExtensionNameSet
+	if explicitTarget && deploymentNameValid(opts.ClusterExtensionName) {
+		var named ocv1.ClusterExtension
+		if err := m.Client.Get(ctx, client.ObjectKey{Name: opts.ClusterExtensionName}, &named); err != nil {
+			return resolvedClusterExtension{}, fmt.Errorf("failed to get ClusterExtension %s: %w", opts.ClusterExtensionName, err)
+		}
+		if named.Annotations[MigratedFromSubscriptionAnnotation] != subRef {
+			return resolvedClusterExtension{}, fmt.Errorf("ClusterExtension %s is not annotated for Subscription %s", opts.ClusterExtensionName, subRef)
+		}
+		return resolvedClusterExtension{name: named.Name, uid: string(named.UID), subRef: subRef}, nil
+	}
+	var ceList ocv1.ClusterExtensionList
+	if err := m.Client.List(ctx, &ceList); err != nil {
+		return resolvedClusterExtension{}, fmt.Errorf("list ClusterExtensions to resolve effective CE name: %w", err)
+	}
+	var matches []resolvedClusterExtension
+	for _, ce := range ceList.Items {
+		if ce.Annotations[MigratedFromSubscriptionAnnotation] != subRef {
+			continue
+		}
+		if explicitTarget && !matchesSanitizedDeploymentName(opts.ClusterExtensionName, ce.Name) {
+			continue
+		}
+		matches = append(matches, resolvedClusterExtension{name: ce.Name, uid: string(ce.UID), subRef: subRef})
+	}
+	switch len(matches) {
+	case 0:
+		if explicitTarget {
+			return resolvedClusterExtension{}, fmt.Errorf("no ClusterExtension annotated for Subscription %s matches %s", subRef, opts.ClusterExtensionName)
+		}
+		return resolvedClusterExtension{}, fmt.Errorf("no ClusterExtension is annotated for Subscription %s", subRef)
+	case 1:
+		return matches[0], nil
+	default:
+		sort.Slice(matches, func(i, j int) bool { return matches[i].name < matches[j].name })
+		names := make([]string, len(matches))
+		for i, match := range matches {
+			names[i] = match.name
+		}
+		return resolvedClusterExtension{}, fmt.Errorf("multiple ClusterExtensions %s are annotated for Subscription %s; pass the exact ClusterExtension name", strings.Join(names, ", "), subRef)
+	}
 }
 
 // Rollback restores an operator to OLMv0 management (R1.1).
 // opts.AcknowledgeInstalled must be true when the CE is Installed=True.
 func (m *Migrator) Rollback(ctx context.Context, opts Options) error {
 	opts.ApplyDefaults()
-	return m.RollbackClusterExtension(ctx, opts.ClusterExtensionName, opts.AcknowledgeInstalled)
+	resolved, err := m.resolveEffectiveCEName(ctx, opts)
+	if err != nil {
+		return err
+	}
+	return m.rollbackClusterExtension(ctx, resolved.name, opts.AcknowledgeInstalled, resolved)
 }
 
 // Cleanup finishes a partial migration in Conflict state by deleting the
 // Subscription and OLMv0 artifacts, leaving the CE intact (R1.1).
 func (m *Migrator) Cleanup(ctx context.Context, opts Options) error {
 	opts.ApplyDefaults()
-	return m.CleanupConflict(ctx, opts.ClusterExtensionName)
+	resolved, err := m.resolveEffectiveCEName(ctx, opts)
+	if err != nil {
+		return err
+	}
+	return m.cleanupConflict(ctx, resolved.name, resolved)
 }

@@ -144,13 +144,13 @@ The currently implemented coverage is described in the Fixtures and CI sections.
 
 | Validation IDs | Scenario | Required assertions |
 |---|---|---|
-| V1.1, V1.2, V1.3, V3.1–V3.7 | Baseline fixture migration | `check`, dry-run, COD rollout completion and availability before CE creation, CE `Installed=True`, field mappings, CE backups/audit, Sub/CSV cleanup. |
+| V1.1, V1.2, V1.3, V3.1–V3.7 | Baseline fixture migration | `check`, dry-run showing the prepared ClusterExtension name, COD rollout completion and availability before CE creation, CE `Installed=True`, field mappings, CE backups/audit, Sub/CSV cleanup. |
 | V4.7 | Cross-namespace fixture migration | Target namespace is created with copied PSA/SCC labels; source Deployments are scaled to zero before target creation; CE and rendered Deployment use the target; collected source Deployment is removed while the source namespace remains. |
 | V4.7 | Acknowledged live namespace deletion | A real OLMv0 installation is converted with `--acknowledge-namespace-delete`; after CE installation in the target namespace, OLMv0 finalizes the CSV and the source namespace is deleted. |
 | V4.8 | System-managed namespace fixture migration | Against the experimental controller profile, verify the explicit opt-in omits `spec.namespace`, migration imports the prepared bundle-metadata namespace into its COS, the catalog COS takes ownership, OLMv1 manages the target Deployment there, and source copies are removed. Unit tests verify unsupported CRDs reject the mode before mutation. |
-| V1.4, V3.18 | Rollback and remigration | Refusal without acknowledgment for installed CE; CE/COS deletion and Subscription restoration with acknowledgment; preserved Deployments lose OLMv1 ownership metadata, retain their UIDs, and are adopted by new COS revisions on a second conversion; on-disk backup files exist before deletion. |
+| V1.4, V3.18 | Rollback and remigration | Refusal without acknowledgment for installed CE; a name-only rollback uses that ClusterExtension; a Subscription lookup fails when no annotated target matches or more than one matches; CE/COS deletion and Subscription restoration with acknowledgment; preserved Deployments lose OLMv1 ownership metadata, retain their UIDs, and are adopted by new COS revisions on a second conversion; on-disk backup files exist before deletion. |
 | V1.5, V4.1 | Conflict cleanup | CE stays; Subscription and OLMv0 artifacts are removed; shared OperatorGroup is retained. |
-| V1.6–V1.8, V2.10 | Batch and argument behavior | Four-section ordering; only Eligible converts; stop/continue behavior; a Subscription named `check` works. |
+| V1.6–V1.8, V2.10 | Batch and argument behavior | Four-section ordering; only Eligible converts; a live batch stops on the first failure unless `--continue-on-error` is set; `convert --all --dry-run` reports a per-target error and continues; a Subscription named `check` works. |
 | V2.1–V2.9, V4.3–V4.5 | Eligibility matrix | One test per incompatibility, expected reason, no mutation on refusal, acknowledgment flips only soft cases. |
 | V2.11 | Non-image source refusal | A non-image CatalogSource referenced by the Subscription or selected by an InstallPlan bundle lookup remains ineligible even if another ClusterCatalog serves the package; conversion leaves OLMv0 resources untouched. |
 | V3.8–V3.11, V3.13–V3.17, V3.19–V3.20 | Catalog migration | image, poll interval, priority, unsupported source, dedup/adoption, overflow, fresh-reference deletion checks, and image/name conflicts. |
@@ -184,7 +184,12 @@ scenario also enforces this prerequisite when invoked directly, and failure diag
 both OLMv0 controller logs to identify installations racing the cutover.
 
 The operator CLI routes single conversion through `Migrator.Migrate`, preview through
-`Check` and `Gather`, and rollback/cleanup through `Rollback` and `Cleanup`. Fixture
+`Check` and `Gather`, and rollback/cleanup through `Rollback` and `Cleanup`. Gather
+returns the prepared ClusterExtension name that Migrate would create. A rollback
+or cleanup request that supplies only a ClusterExtension name uses that name.
+A request that also supplies a Subscription checks the migrated-from annotation,
+including when the explicit name is the Subscription name. An invalid explicit
+name can resolve to its sanitized form, such as `ext-3scale-operator`. Fixture
 refusal tests exercise the public check and preview paths before any mutation; live
 tests exercise the same public conversion and recovery paths against OLMv0.
 `Migrator.Progress` emits typed step/status events to the CLI, including warnings
@@ -196,7 +201,9 @@ one JSON object per line. Records have a `type` (`progress`, `scan`, `check`,
 `command`, and, for single-operator work, `target`.
 For example, `migrate-operators-v0-to-v1 convert my-operator -n operators
 --dry-run --output=jsonl` emits a structured preview without raw resource data,
-followed by a completion result record.
+followed by a completion result record. A successful convert names the created
+ClusterExtension in text, including the `rollback` command, and in the JSONL
+result field `data.clusterExtension`.
 The catalog CLI also accepts `--output=jsonl`; its records use the same progress,
 result, and terminal-error envelope. Each catalog result includes its per-source
 outcome (`created`, `adopted`, `skipped`, `error`, or `dry-run`), reason, and notes.
@@ -204,7 +211,8 @@ Library callers receive typed progress through `CatalogMigrator.Progress` and ca
 use `migration/pkg/clioutput` for text or JSONL rendering.
 Both CLIs fail on text or JSONL progress-write errors. Operator unit tests cover
 the first structured error, text-write failure, and a failed batch result rather
-than a success result; catalog unit tests cover text and JSONL failures even when
+than a success result. They also cover the `--ce-name` hint when every generated
+target name is taken. Catalog unit tests cover text and JSONL failures even when
 the result set is empty. These output tests do not need a cluster.
 
 `make migration/test-e2e-fixture-matrix` runs only deterministic fixture scenarios. `make
@@ -259,7 +267,8 @@ conversion of Eligible operators only (V1.6/V5.9). The target replays a fresh
 ecr-secret fixture and collects CLI coverage in `coverage/fixture/batch`; the fixture
 CI job runs it and includes its data in combined coverage. Unit tests inject
 multiple conversion/preview failures to verify stop-on-error, continuation, and
-nonzero results after partial failure (V1.7). Unit tests also verify that batch
+nonzero results after partial failure (V1.7). A dry-run preview reports each failure,
+including a legal name that is already planned, and continues. Unit tests also verify that batch
 classification applies acknowledgment flags and rejects `-n` or `--ce-name` with `--all`.
 
 `make migration/test-e2e-live-batch` repeats the four-state selection check with

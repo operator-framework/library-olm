@@ -34,7 +34,11 @@ type Options struct {
 	SubscriptionName      string
 	SubscriptionNamespace string
 	ClusterExtensionName  string
-	InstallNamespace      string
+	// ReservedTargetNames are target names already chosen by earlier operators
+	// in this batch dry-run. Name selection treats them as taken. A live batch
+	// does not need them, because each created object is visible to the next operator.
+	ReservedTargetNames []string
+	InstallNamespace    string
 	// SystemManagedInstallNamespace omits ClusterExtension.spec.namespace so an
 	// operator-controller that supports the experimental API can select and
 	// create the namespace declared by the bundle metadata. It is deliberately
@@ -64,14 +68,31 @@ type Options struct {
 	// so deletion is never the default.
 	AcknowledgeNamespaceDelete bool
 
+	// Deprecated: COD is now always used. This field is ignored and will be removed in a future release.
+	UseClusterObjectDeployment bool
+
 	// SystemNamespace is the namespace where COS ref Secrets are created (R2.4).
 	// When empty, migration discovers the operator-controller Deployment namespace.
 	// It is an override for unusual installations, not a production default.
 	SystemNamespace string
+
+	// deploymentNames is the inventory loaded for this migration. Callers leave
+	// it empty. Later preparation and creation reuse it instead of listing again.
+	deploymentNames map[string]deploymentOccupant
+
+	// clusterExtensionNameSet is true when the caller supplied ClusterExtensionName.
+	// defaultsApplied records that ApplyDefaults has already captured that fact.
+	// A later call must not treat the copied Subscription name as an explicit target.
+	clusterExtensionNameSet bool
+	defaultsApplied         bool
 }
 
 // ApplyDefaults fills in default values for any unset optional fields.
 func (o *Options) ApplyDefaults() {
+	if !o.defaultsApplied {
+		o.clusterExtensionNameSet = o.ClusterExtensionName != ""
+		o.defaultsApplied = true
+	}
 	if o.ClusterExtensionName == "" {
 		o.ClusterExtensionName = o.SubscriptionName
 	}
@@ -82,17 +103,23 @@ func (o *Options) ApplyDefaults() {
 
 // MigrationInfo holds the profiled operator information gathered during the migration.
 type MigrationInfo struct {
-	PackageName         string
-	Version             string
-	BundleName          string
-	BundleImage         string
-	Channel             string
-	ManualApproval      bool // true if the Subscription had Manual install plan approval
-	CatalogSourceRef    types.NamespacedName
-	CatalogSourceImage  string // tag-based image from CatalogSource.Spec.Image
-	ResolvedCatalogName string
-	SystemNamespace     string // operator-controller namespace for COS reference Secrets
-	CollectedObjects    []unstructured.Unstructured
+	// ClusterExtensionName is the target name a migration will create. Gather
+	// sets it from the prepared options, including the sanitized ext- name when
+	// the requested name is not legal for ClusterObjectDeployment.
+	ClusterExtensionName string
+	// Deprecated: COD is always used. This field is always true and will be removed in a future release.
+	UseClusterObjectDeployment bool
+	PackageName                string
+	Version                    string
+	BundleName                 string
+	BundleImage                string
+	Channel                    string
+	ManualApproval             bool // true if the Subscription had Manual install plan approval
+	CatalogSourceRef           types.NamespacedName
+	CatalogSourceImage         string // tag-based image from CatalogSource.Spec.Image
+	ResolvedCatalogName        string
+	SystemNamespace            string // operator-controller namespace for COS reference Secrets
+	CollectedObjects           []unstructured.Unstructured
 
 	// SubscriptionConfig holds spec.config from the Subscription for mapping to CE (R4).
 	// spec.config.selector is dropped (never honored in OLMv0; no CE equivalent).
@@ -154,6 +181,10 @@ type Migrator struct {
 	Client     client.Client
 	RESTConfig *rest.Config
 	Progress   ProgressFunc
+	// ResolvedClusterExtensionName is the ClusterExtension name chosen by the
+	// latest successful name check. convert prints it after a real migration
+	// so rollback can use that name.
+	ResolvedClusterExtensionName string
 }
 
 // NewMigrator creates a new Migrator with the given client and REST config.

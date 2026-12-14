@@ -42,6 +42,13 @@ tests. A focused in-cluster Job test verifies that the CLIs can also run using P
 ### 4.1 Library and CLI behavior
 
 - `ScanAll`, `Check`, `Gather`, `Migrate`, `Rollback`, `Cleanup`, and catalog-migration APIs.
+  Gather and Migrate share one prepared ClusterExtension name, including a sanitized name.
+  When every generated name is taken, the error says to pass `--ce-name`. A dry-run
+  collision on a legal name says that name is already planned.
+  Rollback and Cleanup select an explicit name even when it equals the Subscription name,
+  and they do not guess when several annotated targets match. `convert --all --dry-run`
+  keeps planned names unique and continues after a per-target error. A successful
+  convert reports the created ClusterExtension name in text and JSONL.
 - Operator CLI verbs `check`, `convert`, `rollback`, and `cleanup`, including single-target and
   `--all` behavior, dry-run, backup, acknowledgement, and failure-continuation flags.
 - Catalog CLI image CatalogSource conversion, dry-run, deduplication/adoption, and safe source
