@@ -324,7 +324,7 @@ func TestConvertDoneNamesCreatedClusterExtension(t *testing.T) {
 	text := string(output)
 	for _, want := range []string{
 		"openshift-operators/3scale-community-operator is now managed by OLMv1 as ClusterExtension ext-3scale-community-operator",
-		"rollback ext-3scale-community-operator --acknowledge-installed",
+		"migrate-operators-v0-to-v1 rollback ext-3scale-community-operator --acknowledge-installed",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("completion output %q missing %q", text, want)

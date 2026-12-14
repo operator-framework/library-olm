@@ -60,7 +60,9 @@ func (m *Migrator) prepareClusterObjectDeployment(ctx context.Context, name stri
 	}
 	// An existing group must not be taken over merely because its deployment
 	// is absent. Check conflicting labels and names too, before any OLMv0 objects are deleted.
-	// Reuse the inventory name selection already loaded when this migration has one.
+	// A name already recorded in the inventory is rejected from that record.
+	// A name the inventory left free is checked against the current list, because
+	// a ClusterObjectSet may have appeared after name selection. Staging lists again.
 	if occupied != nil {
 		if state, taken := occupied[name]; taken {
 			objectName := state.revision
@@ -69,7 +71,7 @@ func (m *Migrator) prepareClusterObjectDeployment(ctx context.Context, name stri
 			}
 			return fmt.Errorf("ClusterObjectSet %s already occupies migration group %s", objectName, name)
 		}
-		return nil
+		return m.ensureRevisionGroupAvailable(ctx, name)
 	}
 	var revisions ocv1.ClusterObjectSetList
 	if err := m.Client.List(ctx, &revisions); err != nil {

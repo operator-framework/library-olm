@@ -239,7 +239,7 @@ func TestConvertBatchNamesCreatedClusterExtension(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(output)
-	for _, want := range []string{"ClusterExtension ext-3scale-community-operator", "rollback ext-3scale-community-operator --acknowledge-installed"} {
+	for _, want := range []string{"ClusterExtension ext-3scale-community-operator", "migrate-operators-v0-to-v1 rollback ext-3scale-community-operator --acknowledge-installed"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("batch output %q missing %q", text, want)
 		}

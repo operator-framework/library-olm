@@ -87,7 +87,7 @@ func selectedCommandOutput() commandOutput {
 		},
 		convertDone: func(target, name string) error {
 			banner(fmt.Sprintf("Migration complete! %s is now managed by OLMv1 as ClusterExtension %s", target, name))
-			fmt.Printf("  Roll back with: rollback %s --acknowledge-installed\n", name)
+			fmt.Printf("  Roll back with: migrate-operators-v0-to-v1 rollback %s --acknowledge-installed\n", name)
 			fmt.Println()
 			return nil
 		},
@@ -106,7 +106,7 @@ func selectedCommandOutput() commandOutput {
 				if resultErr != nil {
 					fail(fmt.Sprintf("%s: %v", target, resultErr))
 				} else if name := *createdClusterExtension; name != "" {
-					success(fmt.Sprintf("%s is now ClusterExtension %s; roll back with: rollback %s --acknowledge-installed", target, name, name))
+					success(fmt.Sprintf("%s is now ClusterExtension %s; roll back with: migrate-operators-v0-to-v1 rollback %s --acknowledge-installed", target, name, name))
 				}
 				return nil
 			}

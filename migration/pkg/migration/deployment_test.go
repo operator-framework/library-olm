@@ -1209,8 +1209,8 @@ func TestMigrationReusesNameInventory(t *testing.T) {
 		if _, err := m.CreateMigrationResources(ctx, opts, &MigrationInfo{PackageName: "package", Channel: "stable"}, &Backup{}); err != nil {
 			t.Fatal(err)
 		}
-		if *extensions != 1 || *deployments != 1 || *revisions != 2 {
-			t.Fatalf("create lists = extensions %d, deployments %d, revisions %d, want one name inventory and one staging recheck", *extensions, *deployments, *revisions)
+		if *extensions != 1 || *deployments != 1 || *revisions != 4 {
+			t.Fatalf("create lists = extensions %d, deployments %d, revisions %d, want one name inventory, preparation rechecks, and one staging recheck", *extensions, *deployments, *revisions)
 		}
 	})
 
@@ -1228,6 +1228,23 @@ func TestMigrationReusesNameInventory(t *testing.T) {
 			t.Fatalf("Migrate lists = extensions %d, deployments %d, revisions %d, want 1 each", *extensions, *deployments, *revisions)
 		}
 	})
+}
+
+func TestPrepareRechecksRevisionGroupAfterInventory(t *testing.T) {
+	ctx := context.Background()
+	m := migrationTestClient(t, establishedClusterObjectDeploymentCRD())
+	opts, err := m.ensureValidClusterExtensionName(ctx, Options{
+		SubscriptionName: "redis-operator", SubscriptionNamespace: "ns", SystemNamespace: "controller",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Client.Create(ctx, &ocv1.ClusterObjectSet{ObjectMeta: metav1.ObjectMeta{Name: "redis-operator-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.PrepareClusterObjectSet(ctx, opts); err == nil || !strings.Contains(err.Error(), "redis-operator-1") {
+		t.Fatalf("PrepareClusterObjectSet() error = %v, want the revision that appeared after name selection", err)
+	}
 }
 
 func TestLongSubscriptionNameFitsDeploymentLimit(t *testing.T) {
