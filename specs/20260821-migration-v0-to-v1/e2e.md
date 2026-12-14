@@ -163,6 +163,15 @@ two eligible operators (V5.9). The fixture and live CI jobs run these cases.
 
 ## Test implementation and coverage
 
+The focused `make migration/test-e2e-recovery-cleanup` fixture target tests
+`cleanup-recovery` after COD adoption. It previews exact CE annotation keys,
+checks refusal without rollback-loss acknowledgment, removes backups, checks
+that rollback is then unavailable, and retries optional metadata cleanup. The
+target uses the same fixture cluster and contributes CLI coverage in CI.
+`cleanup-recovery` edits ClusterExtension annotations only. It preserves the
+`migrated-from-subscription` provenance marker and leaves COD templates and COS
+revisions untouched so cleanup does not trigger another rollout.
+
 Use Go's `testing` package with `testify`-free polling helpers and `client-go` against the
 kind kubeconfig. Tests are in `test/e2e/migration`, protected by the `e2e` build tag so `make migration/test-unit`
 remains unit-only. The test process invokes the built CLIs for command behavior; it uses
@@ -217,9 +226,9 @@ under `artifacts/e2e/coverage`. `make migration/test-unit` writes the unit profi
 `artifacts/coverage`; after the E2E suites have run, `make migration/report-coverage-all` merges
 their profiles and displays the combined result. `make migration/test-coverage-all` reruns unit
 tests before displaying that report. The in-cluster Job is intentionally uninstrumented and does
-not contribute coverage. The ≥80% target measures `migration/pkg/...` statements across the
-combined unit and coverage-producing E2E profiles, with no separate per-suite minimum. This
-combined threshold is not yet enforced by the Make target or CI.
+not contribute coverage. Combined unit and coverage-producing E2E profiles are reported for
+`migration/pkg/...` inspection. The previously stated 80% figure is informational; no
+percentage will be enforced by Make, CI, or the Phase 8 exit criteria.
 
 ## CI status
 
